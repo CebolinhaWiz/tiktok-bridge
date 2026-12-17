@@ -12,14 +12,11 @@ mesmo assim e fica tentando reconectar (o TikSocket pode subir depois).
 
 import logging
 import sys
-import threading
 
-from .chatwoot import ChatwootClient
 from .config import ConfigError, load_config
 from .server import BridgeHTTPServer
-from .service import BridgeService
 from .store import Store
-from .tiksocket_client import TikSocketClient
+from .workers import WorkerManager
 
 
 def main():
@@ -40,23 +37,21 @@ def main():
         chatwoot_url=config.chatwoot_url,
         master_key=config.bridge_master_key,
     )
-    tiktok = TikSocketClient(config.tiksocket_url, config.tiksocket_token, config.tiktok_account)
-    chatwoot = ChatwootClient(config.chatwoot_url, config.chatwoot_inbox_identifier)
-    service = BridgeService(config, store, tiktok, chatwoot)
-    # O identifier é resolvido a cada chamada (env primeiro, senão o
-    # cadastro via /register-inbox), então a caixa pode chegar depois
-    # da ponte subir sem precisar reiniciar.
-    chatwoot.set_identifier_source(service.effective_inbox_identifier)
+    # Um worker por conta (sessão TikSocket + conexão Chatwoot
+    # próprias), até BRIDGE_MAX_ACCOUNTS simultâneos. A conta padrão
+    # mantém o fluxo legado; o supervisor reconcilia contas/conexões
+    # criadas pela API sem reiniciar a ponte.
+    manager = WorkerManager(config, store)
+    manager.start()
+    service = manager.default_worker
 
     try:
-        tiktok.health()
+        service.tiktok.health()
         service.note("TikSocket respondeu ao health check.")
     except Exception as exc:  # noqa: BLE001 - sobe mesmo assim, o SSE tenta de novo
         service.note(f"TikSocket não respondeu na largada ({exc}); tentando reconectar.")
 
-    threading.Thread(target=service.sse_loop, name="sse", daemon=True).start()
-    threading.Thread(target=service.comment_loop, name="comentarios", daemon=True).start()
-    BridgeHTTPServer(config, service).start()
+    BridgeHTTPServer(config, service, manager).start()
 
 
 if __name__ == "__main__":

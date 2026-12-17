@@ -172,7 +172,8 @@ class Store:
             self.default_connection_id = self._ensure_default_connection(
                 chatwoot_url or "")
             self._backfill_account_columns()
-            self._conn.execute("PRAGMA user_version=1")
+            self._rebuild_composite_keys()
+            self._conn.execute("PRAGMA user_version=2")
             self._conn.commit()
 
     # -- migração multi-conta -------------------------------------------
@@ -264,6 +265,65 @@ class Store:
         )
         return connection_id
 
+    # Chaves compostas por conta/conexão: o mesmo chat/comentário/
+    # mensagem pode existir em duas contas sem colidir, e o mesmo
+    # display_id pode existir em dois Chatwoots. A reconstrução copia
+    # tudo (INSERT OR IGNORE) e só roda se a chave ainda é a antiga.
+    _COMPOSITE = {
+        "delivered": (
+            "kind, tiktok_id, chatwoot_message_id, created_at,"
+            " account_id, connection_id",
+            "CREATE TABLE delivered_new ("
+            " kind TEXT NOT NULL, tiktok_id TEXT NOT NULL,"
+            " chatwoot_message_id INTEGER, created_at TEXT NOT NULL,"
+            " account_id INTEGER REFERENCES tiktok_accounts(id),"
+            " connection_id INTEGER REFERENCES chatwoot_connections(id),"
+            " PRIMARY KEY (kind, tiktok_id, account_id))",
+        ),
+        "conversations": (
+            "tiktok_chat_id, source_id, display_id, updated_at,"
+            " account_id, connection_id",
+            "CREATE TABLE conversations_new ("
+            " tiktok_chat_id TEXT NOT NULL, source_id TEXT NOT NULL,"
+            " display_id INTEGER NOT NULL, updated_at TEXT NOT NULL,"
+            " account_id INTEGER REFERENCES tiktok_accounts(id),"
+            " connection_id INTEGER REFERENCES chatwoot_connections(id),"
+            " PRIMARY KEY (tiktok_chat_id, account_id))",
+        ),
+        "comment_conversations": (
+            "tiktok_comment_id, display_id, post_id, created_at,"
+            " account_id, connection_id",
+            "CREATE TABLE comment_conversations_new ("
+            " tiktok_comment_id TEXT NOT NULL,"
+            " display_id INTEGER NOT NULL, post_id TEXT NOT NULL,"
+            " created_at TEXT NOT NULL,"
+            " account_id INTEGER REFERENCES tiktok_accounts(id),"
+            " connection_id INTEGER REFERENCES chatwoot_connections(id),"
+            " PRIMARY KEY (tiktok_comment_id, account_id))",
+        ),
+        "display_map": (
+            "display_id, source_id, account_id, connection_id",
+            "CREATE TABLE display_map_new ("
+            " display_id INTEGER NOT NULL, source_id TEXT NOT NULL,"
+            " account_id INTEGER REFERENCES tiktok_accounts(id),"
+            " connection_id INTEGER REFERENCES chatwoot_connections(id),"
+            " PRIMARY KEY (display_id, connection_id))",
+        ),
+    }
+
+    def _rebuild_composite_keys(self):
+        for table, (cols, ddl) in self._COMPOSITE.items():
+            pk = [r[1] for r in self._conn.execute(
+                f"PRAGMA table_info({table})").fetchall() if r[5]]
+            if len(pk) >= 2:
+                continue  # já é composta
+            self._conn.execute(ddl)
+            self._conn.execute(
+                f"INSERT OR IGNORE INTO {table}_new ({cols})"
+                f" SELECT {cols} FROM {table}")
+            self._conn.execute(f"DROP TABLE {table}")
+            self._conn.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+
     def _backfill_account_columns(self):
         for table in _TABLES_WITH_ACCOUNT:
             self._conn.execute(
@@ -276,11 +336,13 @@ class Store:
 
     # -- fluxo atual ------------------------------------------------------
 
-    def was_delivered(self, kind, tiktok_id):
+    def was_delivered(self, kind, tiktok_id, account_id=None):
         with self._lock:
             row = self._conn.execute(
-                "SELECT 1 FROM delivered WHERE kind = ? AND tiktok_id = ?",
-                (kind, str(tiktok_id)),
+                "SELECT 1 FROM delivered WHERE kind = ? AND tiktok_id = ?"
+                " AND account_id = ?",
+                (kind, str(tiktok_id),
+                 account_id or self.default_account_id),
             ).fetchone()
             return row is not None
 
@@ -297,11 +359,13 @@ class Store:
             )
             self._conn.commit()
 
-    def get_conversation(self, tiktok_chat_id):
+    def get_conversation(self, tiktok_chat_id, account_id=None):
         with self._lock:
             row = self._conn.execute(
-                "SELECT display_id FROM conversations WHERE tiktok_chat_id = ?",
-                (str(tiktok_chat_id),),
+                "SELECT display_id FROM conversations"
+                " WHERE tiktok_chat_id = ? AND account_id = ?",
+                (str(tiktok_chat_id),
+                 account_id or self.default_account_id),
             ).fetchone()
             return row[0] if row else None
 
@@ -325,12 +389,13 @@ class Store:
             )
             self._conn.commit()
 
-    def get_comment_conversation(self, tiktok_comment_id):
+    def get_comment_conversation(self, tiktok_comment_id, account_id=None):
         with self._lock:
             row = self._conn.execute(
                 "SELECT display_id FROM comment_conversations"
-                " WHERE tiktok_comment_id = ?",
-                (str(tiktok_comment_id),),
+                " WHERE tiktok_comment_id = ? AND account_id = ?",
+                (str(tiktok_comment_id),
+                 account_id or self.default_account_id),
             ).fetchone()
             return row[0] if row else None
 
@@ -347,12 +412,19 @@ class Store:
             )
             self._conn.commit()
 
-    def get_source_by_display(self, display_id):
+    def get_source_by_display(self, display_id, connection_id=None):
         with self._lock:
-            row = self._conn.execute(
-                "SELECT source_id FROM display_map WHERE display_id = ?",
-                (display_id,),
-            ).fetchone()
+            if connection_id:
+                row = self._conn.execute(
+                    "SELECT source_id FROM display_map"
+                    " WHERE display_id = ? AND connection_id = ?",
+                    (display_id, connection_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT source_id FROM display_map WHERE display_id = ?",
+                    (display_id,),
+                ).fetchone()
             return row[0] if row else None
 
     def save_display_map(self, display_id, source_id,
@@ -385,7 +457,29 @@ class Store:
     # -- caixa cadastrada via endpoint ------------------------------------
 
     def save_registered_inbox(self, identifier, secret, webhook_url=None,
-                              inbox_name=None):
+                              inbox_name=None, connection_id=None):
+        if connection_id and connection_id != self.default_connection_id:
+            # Caixa de outra conta: grava só na conexão dela (secret
+            # criptografado exige BRIDGE_MASTER_KEY) e NÃO toca no
+            # cadastro legado da conta padrão.
+            with self._lock:
+                secret_encrypted = None
+                if secret:
+                    if not self._master_key:
+                        raise ValueError("master_key_required")
+                    secret_encrypted = encrypt_secret(
+                        self._master_key, str(secret))
+                self._conn.execute(
+                    "UPDATE chatwoot_connections SET inbox_identifier = ?,"
+                    " inbox_name = ?, webhook_url = ?,"
+                    " secret_encrypted = COALESCE(?, secret_encrypted),"
+                    " active = 1, updated_at = ? WHERE id = ?",
+                    (str(identifier), str(inbox_name or ""),
+                     str(webhook_url or ""), secret_encrypted, _now(),
+                     connection_id),
+                )
+                self._conn.commit()
+            return
         """Guarda o cadastro da caixa (endpoint POST /register-inbox).
 
         Uma linha só: um novo cadastro substitui o anterior. As chaves
@@ -691,6 +785,71 @@ class Store:
                 (account_id, key, response_json, _now()))
             self._conn.commit()
 
+
+    def get_account_by_session(self, session_name):
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._ACCOUNT_COLS} FROM tiktok_accounts"
+                " WHERE session_name = ?", (str(session_name),)).fetchone()
+            return self._account_dict(row) if row else None
+
+    def update_account_status(self, account_id, status, error="",
+                              username=None):
+        with self._lock:
+            if username:
+                self._conn.execute(
+                    "UPDATE tiktok_accounts SET status = ?, last_error = ?,"
+                    " username = ?, last_connected_at = CASE WHEN ? = 'open'"
+                    " THEN ? ELSE last_connected_at END, updated_at = ?"
+                    " WHERE id = ?",
+                    (status, error, username, status, _now(), _now(),
+                     account_id))
+            else:
+                self._conn.execute(
+                    "UPDATE tiktok_accounts SET status = ?, last_error = ?,"
+                    " last_connected_at = CASE WHEN ? = 'open' THEN ?"
+                    " ELSE last_connected_at END, updated_at = ?"
+                    " WHERE id = ?",
+                    (status, error, status, _now(), _now(), account_id))
+            self._conn.commit()
+
+    def active_connection_for_account(self, account_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id FROM chatwoot_connections"
+                " WHERE tiktok_account_id = ? AND active = 1"
+                " ORDER BY id LIMIT 1", (account_id,)).fetchone()
+            return self.get_connection_raw(row[0]) if row else None
+
+    def get_connection_raw(self, connection_id):
+        """Conexão com identifier e secret decifrado (uso interno do
+        worker/webhook; nunca devolver isto pela API)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, tiktok_account_id, name, base_url,"
+                " inbox_identifier, inbox_name, webhook_url,"
+                " secret_encrypted, active FROM chatwoot_connections"
+                " WHERE id = ?", (connection_id,)).fetchone()
+            if not row:
+                return None
+            secret = ""
+            if row[7] and self._master_key:
+                try:
+                    secret = decrypt_secret(self._master_key, row[7])
+                except ValueError:
+                    secret = ""
+            return {"id": row[0], "tiktok_account_id": row[1],
+                    "name": row[2], "base_url": row[3],
+                    "inbox_identifier": row[4], "inbox_name": row[5],
+                    "webhook_url": row[6], "secret": secret,
+                    "active": bool(row[8])}
+
+    def list_active_connections_raw(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM chatwoot_connections WHERE active = 1"
+                " ORDER BY id").fetchall()
+            return [self.get_connection_raw(r[0]) for r in rows]
 
     def close(self):
         with self._lock:
