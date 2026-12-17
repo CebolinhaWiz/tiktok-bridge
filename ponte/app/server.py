@@ -13,8 +13,14 @@ Rotas:
 - POST /login/qr          -> pede um QR novo
 - POST /webhook/chatwoot  -> recebe message_created do Chatwoot
 - POST /register-inbox    -> cadastro automático da caixa TikTok Lite
-- /api/v1/*               -> REST API (app/api.py, Bearer API key)
   (o Chatwoot entrega identifier e secret ao criar a caixa)
+- /conta/<session_name>/... -> as mesmas rotas de status/login/cadastro
+  (e webhook) roteadas para a conta daquela sessão; é a URL que a
+  segunda pessoa coloca na caixa TikTok Lite dela, com o mesmo token.
+  Sem prefixo, tudo continua na conta padrão. Sessão inexistente no
+  prefixo (ou indicada no cadastro) dá 404 account_not_found — nunca
+  cai na conta padrão em silêncio.
+- /api/v1/*               -> REST API (app/api.py, Bearer API key)
 
 O webhook é autenticado pela assinatura HMAC do Chatwoot:
   X-Chatwoot-Signature: sha256=<HMAC-SHA256(secret, "<timestamp>.<corpo>")>
@@ -32,7 +38,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .api import Api
 
@@ -61,6 +67,19 @@ def _esc(value):
     return html.escape(str(value if value is not None else ""))
 
 
+def split_account_prefix(path):
+    """'/conta/gleicylene/login' -> ('gleicylene', '/login').
+
+    Sem prefixo devolve (None, path). '/conta/<sessão>' e
+    '/conta/<sessão>/' são a página de status daquela conta.
+    """
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[1] == "conta" and parts[2]:
+        rest = "/" + "/".join(parts[3:])
+        return unquote(parts[2]), rest
+    return None, path
+
+
 class BridgeHTTPServer:
     def __init__(self, config, service, manager=None):
         self.config = config
@@ -83,6 +102,29 @@ class BridgeHTTPServer:
                 if worker:
                     return worker
             return service
+
+        def worker_for_session(session_name):
+            """(worker, account, erro) da sessão do prefixo /conta/.
+
+            Estrito: sessão inexistente é erro, nunca a conta padrão.
+            Conta existe mas sem vaga de worker: account_limit_reached.
+            """
+            if manager:
+                account = manager.store.get_account_by_session(session_name)
+                if account is None:
+                    return None, None, "account_not_found"
+                worker = manager.get_worker(account["id"])
+                if worker is None:
+                    manager.sync()
+                    worker = manager.get_worker(account["id"])
+                if worker is None:
+                    return None, account, "account_limit_reached"
+                return worker, account, None
+            # Sem manager (conta única): só a sessão padrão existe.
+            default = service.store.get_account(service.account_id)
+            if default and default["session_name"] == session_name:
+                return service, default, None
+            return None, None, "account_not_found"
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -135,6 +177,32 @@ class BridgeHTTPServer:
                 query = parse_qs(urlparse(self.path).query)
                 return (query.get("account_id") or [None])[0]
 
+            def _base_path(self, session_name):
+                if not session_name:
+                    return ""
+                return "/conta/" + quote(session_name, safe="")
+
+            def _resolve_worker(self, session_name):
+                """Worker da rota: prefixo /conta/<sessão> manda; sem
+                prefixo vale ?account_id= (legado) e a padrão. Sessão
+                do prefixo inexistente/sem vaga responde erro claro e
+                devolve None — nunca cai na padrão em silêncio."""
+                if not session_name:
+                    return worker_for(self._account_id_param())
+                worker, _account, error = worker_for_session(session_name)
+                if error == "account_not_found":
+                    self._send_json(404, {
+                        "error": "account_not_found",
+                        "session_name": session_name,
+                        "message": "Nenhuma conta com essa sessão. "
+                                   "Confira a URL /conta/<sessão>."})
+                    return None
+                if error:
+                    self._send_json(409, {"error": error,
+                                          "session_name": session_name})
+                    return None
+                return worker
+
             # -- rotas ---------------------------------------------------
 
             def _handle_api(self, method):
@@ -150,17 +218,18 @@ class BridgeHTTPServer:
                 if parsed.path.startswith("/api/v1"):
                     self._handle_api("GET")
                     return
-                if parsed.path == "/health":
+                session_name, path = split_account_prefix(parsed.path)
+                if path == "/health" and not session_name:
                     self._send_json(200, {"status": "ok"})
                     return
-                if parsed.path == "/login":
-                    self._handle_login_state()
+                if path == "/login":
+                    self._handle_login_state(session_name)
                     return
-                if parsed.path == "/login/screenshot":
-                    self._handle_screenshot()
+                if path == "/login/screenshot":
+                    self._handle_screenshot(session_name)
                     return
-                if parsed.path == "/":
-                    self._handle_status_page()
+                if path == "/":
+                    self._handle_status_page(session_name)
                     return
                 self._send_json(404, {"error": "not_found"})
 
@@ -178,37 +247,44 @@ class BridgeHTTPServer:
                 if parsed.path.startswith("/api/v1"):
                     self._handle_api("POST")
                     return
-                if parsed.path == "/webhook/chatwoot":
-                    self._handle_webhook()
+                session_name, path = split_account_prefix(parsed.path)
+                if path == "/webhook/chatwoot":
+                    self._handle_webhook(session_name)
                     return
-                if parsed.path == "/register-inbox":
-                    self._handle_register_inbox()
+                if path == "/register-inbox":
+                    self._handle_register_inbox(session_name)
                     return
-                if parsed.path in ("/login/code", "/login/tap", "/login/press", "/login/qr", "/login/email"):
-                    self._handle_login_action(parsed.path)
+                if path in ("/login/code", "/login/tap", "/login/press", "/login/qr", "/login/email"):
+                    self._handle_login_action(path, session_name)
                     return
                 self._send_json(404, {"error": "not_found"})
 
             # -- página de status ----------------------------------------
 
-            def _handle_status_page(self):
+            def _handle_status_page(self, session_name=None):
                 if not self._status_token_ok():
                     self._send(401, "<h1>Não autorizado</h1><p>Abra a página com o token.</p>")
                     return
-                account_id = self._account_id_param()
-                worker = worker_for(account_id)
+                worker = self._resolve_worker(session_name)
+                if worker is None:
+                    return
+                account_id = None if session_name else self._account_id_param()
                 view = worker.login_display()
                 self._send(200, render_status_page(
-                    worker, view, self._token_suffix(account_id)))
+                    worker, view, self._token_suffix(account_id),
+                    base_path=self._base_path(session_name)))
 
-            def _handle_login_state(self):
+            def _handle_login_state(self, session_name=None):
                 """GET /login: estado do login em JSON, para o Chatwoot
                 mostrar o QR e a verificação dentro dele, sem abrir a
                 página de status. Mesmo token da página de status."""
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                view = worker_for(self._account_id_param()).login_display()
+                worker = self._resolve_worker(session_name)
+                if worker is None:
+                    return
+                view = worker.login_display()
                 if not isinstance(view, dict):
                     view = {"error": "resposta inesperada do TikSocket"}
                 prompt = view.get("prompt") or {}
@@ -231,9 +307,12 @@ class BridgeHTTPServer:
                     payload["error"] = view.get("error")
                 self._send_json(200, payload)
 
-            def _handle_screenshot(self):
+            def _handle_screenshot(self, session_name=None):
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
+                    return
+                worker = self._resolve_worker(session_name)
+                if worker is None:
                     return
                 # O TikSocket às vezes devolve 500 transitório ("Server got
                 # itself in trouble") e a imagem do quebra-cabeça não
@@ -242,8 +321,7 @@ class BridgeHTTPServer:
                 last_exc = None
                 for attempt in range(2):
                     try:
-                        image = worker_for(
-                        self._account_id_param()).tiktok.puzzle_screenshot()
+                        image = worker.tiktok.puzzle_screenshot()
                     except Exception as exc:  # noqa: BLE001
                         last_exc = exc
                         if attempt == 0:
@@ -286,12 +364,14 @@ class BridgeHTTPServer:
                     return (x, y, x2, y2)
                 return (x, y)
 
-            def _handle_login_action(self, path):
+            def _handle_login_action(self, path, session_name=None):
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
                     return
+                worker = self._resolve_worker(session_name)
+                if worker is None:
+                    return
                 body = self._read_body()
-                worker = worker_for(self._account_id_param())
                 content_type = (self.headers.get("Content-Type") or "").lower()
                 if "application/json" in content_type:
                     # Modo JSON (Chatwoot): responde JSON, sem redirect.
@@ -303,7 +383,7 @@ class BridgeHTTPServer:
                     if not isinstance(payload, dict):
                         self._send_json(400, {"error": "invalid_json"})
                         return
-                    if payload.get("account_id"):
+                    if payload.get("account_id") and not session_name:
                         worker = worker_for(payload.get("account_id"))
                     try:
                         if path == "/login/code":
@@ -358,12 +438,15 @@ class BridgeHTTPServer:
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
                     return
+                account_id = (None if session_name
+                              else self._account_id_param())
                 self._redirect(
-                    "/" + self._token_suffix(self._account_id_param()))
+                    self._base_path(session_name) + "/"
+                    + self._token_suffix(account_id))
 
             # -- cadastro da caixa (endpoint do Chatwoot) ----------------
 
-            def _handle_register_inbox(self):
+            def _handle_register_inbox(self, session_name=None):
                 # Falhar fechado: sem BRIDGE_STATUS_TOKEN configurado o
                 # endpoint fica desativado — nunca aceitar cadastro sem
                 # autenticação.
@@ -390,7 +473,13 @@ class BridgeHTTPServer:
                 account_id = (payload.get("account_id")
                               or payload.get("tiktok_account_id")
                               or (query.get("account_id") or [None])[0])
-                session_name = (payload.get("session_name")
+                # O prefixo /conta/<sessão> manda: é ele que o Chatwoot
+                # da segunda pessoa usa na URL da caixa. Sem prefixo,
+                # vale session_name do corpo/query (legado).
+                if session_name:
+                    account_id = None
+                session_name = (session_name
+                                or payload.get("session_name")
                                 or (query.get("session_name") or [None])[0])
                 try:
                     if manager:
@@ -400,12 +489,32 @@ class BridgeHTTPServer:
                             inbox_name=payload.get("inbox_name"),
                             account_id=account_id,
                             session_name=session_name)
+                    elif session_name or account_id:
+                        # Sem manager só existe a conta padrão: sessão/
+                        # conta indicada que não é ela é erro claro.
+                        _worker, _account, error = worker_for_session(
+                            session_name) if session_name else (None, None,
+                                                                "account_not_found")
+                        if error:
+                            raise LookupError(session_name or account_id)
+                        service.register_inbox(
+                            identifier, secret,
+                            webhook_url=payload.get("webhook_url"),
+                            inbox_name=payload.get("inbox_name"))
+                        result = {}
                     else:
                         service.register_inbox(
                             identifier, secret,
                             webhook_url=payload.get("webhook_url"),
                             inbox_name=payload.get("inbox_name"))
                         result = {}
+                except LookupError:
+                    self._send_json(404, {
+                        "error": "account_not_found",
+                        "session_name": session_name,
+                        "message": "Nenhuma conta com essa sessão. "
+                                   "Confira a URL /conta/<sessão>."})
+                    return
                 except ValueError:
                     # Segunda caixa sem BRIDGE_MASTER_KEY: recusa em vez
                     # de gravar secret em texto puro ou sobrescrever a
@@ -416,8 +525,19 @@ class BridgeHTTPServer:
 
             # -- webhook do Chatwoot --------------------------------------
 
-            def _handle_webhook(self):
+            def _handle_webhook(self, session_name=None):
                 body = self._read_body()
+                if session_name:
+                    # URL /conta/<sessão>/webhook/chatwoot (bridge_url
+                    # com prefixo): sessão inexistente é erro claro; o
+                    # roteamento continua pelo secret que assinou.
+                    _worker, _account, error = worker_for_session(
+                        session_name)
+                    if error == "account_not_found":
+                        self._send_json(404, {
+                            "error": "account_not_found",
+                            "session_name": session_name})
+                        return
                 # O secret é o efetivo (env primeiro, senão o cadastro via
                 # /register-inbox). Sem secret nenhum, recusa tudo: sem
                 # caixa não há assinatura válida para conferir.
@@ -463,7 +583,7 @@ class BridgeHTTPServer:
         server.serve_forever()
 
 
-def render_status_page(service, view, token_suffix):
+def render_status_page(service, view, token_suffix, base_path=""):
     """Página simples, pensada para abrir no celular (é por ela que o QR é
     escaneado). Sem JavaScript, sem dependência externa."""
     state = _esc(view.get("state") or service.connection)
@@ -490,7 +610,7 @@ def render_status_page(service, view, token_suffix):
         qr_html = (
             '<p>Escaneie com o TikTok no celular: Perfil, ícone de escanear no canto superior.</p>'
             f'<img src="{_esc(qr["image"])}" alt="QR de login do TikTok" class="qr">'
-            '<form method="post" action="/login/qr' + token_suffix + '">'
+            '<form method="post" action="' + base_path + '/login/qr' + token_suffix + '">'
             '<button type="submit">Gerar outro QR</button></form>'
         )
     elif state not in ("open", "aberto", "verify", "verificacao"):
@@ -498,7 +618,7 @@ def render_status_page(service, view, token_suffix):
         # precisa aparecer aqui também, senão não há como pedir o QR.
         qr_html = (
             '<p>O QR ainda não apareceu. Toque em Pedir QR, aguarde alguns segundos e atualize a página.</p>'
-            '<form method="post" action="/login/qr' + token_suffix + '">'
+            '<form method="post" action="' + base_path + '/login/qr' + token_suffix + '">'
             '<button type="submit">Pedir QR</button></form>'
         )
 
@@ -519,7 +639,7 @@ def render_status_page(service, view, token_suffix):
             if idx is None:
                 idx = pos
             buttons_html += (
-                '<form method="post" action="/login/press' + token_suffix + '" style="display:inline;">'
+                '<form method="post" action="' + base_path + '/login/press' + token_suffix + '" style="display:inline;">'
                 f'<input type="hidden" name="index" value="{int(idx)}">'
                 f'<button type="submit">{_esc(label)}</button></form> '
             )
@@ -532,7 +652,7 @@ def render_status_page(service, view, token_suffix):
         # do código, para o fluxo ser: clicar aqui, receber o código,
         # digitar na caixa abaixo e enviar.
         prompt_html += (
-            '<form method="post" action="/login/email' + token_suffix + '">'
+            '<form method="post" action="' + base_path + '/login/email' + token_suffix + '">'
             '<button type="submit">Enviar código por email</button></form>'
         )
         # O campo de código aparece sempre que há um prompt de verificação:
@@ -540,7 +660,7 @@ def render_status_page(service, view, token_suffix):
         # TikTok (a tela de código já pode estar aberta enquanto o estado
         # ainda diz "qr") — e sem o campo não há como enviar o código.
         prompt_html += (
-            '<form method="post" action="/login/code' + token_suffix + '">'
+            '<form method="post" action="' + base_path + '/login/code' + token_suffix + '">'
             '<label>Código recebido por SMS ou e-mail: '
             '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
             '<button type="submit">Enviar código</button></form>'
@@ -549,8 +669,8 @@ def render_status_page(service, view, token_suffix):
             prompt_html += (
                 '<p>Quebra-cabeça: arraste a peça até o buraco. Veja a foto e informe '
                 "as coordenadas (0 a 1) de onde a peça está e para onde ela vai.</p>"
-                f'<img src="/login/screenshot{token_suffix}" alt="Quebra-cabeça" class="captcha">'
-                '<form method="post" action="/login/tap' + token_suffix + '">'
+                f'<img src="{base_path}/login/screenshot{token_suffix}" alt="Quebra-cabeça" class="captcha">'
+                '<form method="post" action="' + base_path + '/login/tap' + token_suffix + '">'
                 '<label>De x: <input name="x" value="0.3" size="4"></label> '
                 '<label>y: <input name="y" value="0.5" size="4"></label><br>'
                 '<label>Para x: <input name="x2" value="0.7" size="4"></label> '
@@ -635,7 +755,7 @@ a.refresh {{ display: inline-flex; align-items: center; min-height: 44px; paddin
 <h2>Últimos eventos</h2>
 <ul class="log">{lines or "<li>Nada ainda.</li>"}</ul>
 </section>
-<p><a class="refresh" href="/{token_suffix}">Atualizar</a></p>
+<p><a class="refresh" href="{base_path}/{token_suffix}">Atualizar</a></p>
 </main>
 </body>
 </html>"""

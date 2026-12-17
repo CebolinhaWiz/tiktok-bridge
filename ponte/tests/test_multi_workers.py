@@ -1,17 +1,20 @@
 """Workers multi-conta: segunda conta loga e trabalha sem tocar na
 primeira. Fakes de TikSocket/Chatwoot, sem rede."""
 
+import http.client
 import json
 import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.api import Api
 from app.config import Config
+from app.server import BridgeHTTPServer
 from app.store import Store
 from app.workers import WorkerManager
 
@@ -24,13 +27,16 @@ class FakeTikTok:
         self.sent = []
         self.codes = []
         self.qr_requests = 0
+        self.taps = []
+        self.presses = []
 
     def health(self):
         return {"ok": True}
 
     def login_state(self):
         return {"state": "qr", "status": "aguardando",
-                "profile": {}, "qr": {"image": "data:image/png;base64,QR"},
+                "profile": {"username": self.account},
+                "qr": {"image": "data:image/png;base64,QR"},
                 "prompt": {}}
 
     def request_qr(self):
@@ -39,6 +45,17 @@ class FakeTikTok:
 
     def submit_code(self, code):
         self.codes.append(code)
+        return {"ok": True}
+
+    def puzzle_screenshot(self):
+        return b"jpeg-" + self.account.encode()
+
+    def tap(self, *coords):
+        self.taps.append(coords)
+        return {"ok": True}
+
+    def press(self, index):
+        self.presses.append(index)
         return {"ok": True}
 
     def send_message(self, chat_id, text, client_id):
@@ -257,6 +274,129 @@ class TestApiLoginSegundaConta(MultiBase):
             "GET", f"/api/v1/accounts/{third['id']}/login")
         self.assertEqual(status, 409)
         self.assertEqual(body["error"], "account_limit_reached")
+
+
+class TestUrlPorConta(MultiBase):
+    """Prefixo /conta/<sessão>: a URL que a segunda pessoa coloca na
+    caixa TikTok Lite dela (mesmo token global) roteia status, login
+    e cadastro para a conta dela; sem prefixo, conta padrão."""
+
+    def setUp(self):
+        super().setUp()
+        self.config.bridge_host = "127.0.0.1"
+        self.config.bridge_port = 0
+        self.httpd = BridgeHTTPServer(
+            self.config, self.manager.default_worker,
+            self.manager).build_server()
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever,
+                         daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        super().tearDown()
+
+    def call(self, method, path, payload=None, headers=None):
+        body = json.dumps(payload).encode() if payload is not None else None
+        hdrs = dict(headers or {})
+        if payload is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                          timeout=5)
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        try:
+            parsed = json.loads(data)
+        except ValueError:
+            parsed = data.decode("utf-8", "replace")
+        return resp.status, parsed
+
+    def test_login_qr_codigo_screenshot_na_conta_do_prefixo(self):
+        self.add_second_account()
+        status, body = self.call(
+            "GET", "/conta/gleicylene/login?token=status-tok")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["profile"]["username"], "gleicylene")
+        status, body = self.call("GET", "/login?token=status-tok")
+        self.assertEqual(body["profile"]["username"], "default")
+
+        status, _ = self.call(
+            "POST", "/conta/gleicylene/login/qr?token=status-tok", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.tiktoks["gleicylene"].qr_requests, 1)
+        self.assertEqual(self.tiktoks["default"].qr_requests, 0)
+
+        status, _ = self.call(
+            "POST", "/conta/gleicylene/login/code?token=status-tok",
+            {"code": "654321"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.tiktoks["gleicylene"].codes, ["654321"])
+        self.assertEqual(self.tiktoks["default"].codes, [])
+
+        status, body = self.call(
+            "GET", "/conta/gleicylene/login/screenshot?token=status-tok")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, "jpeg-gleicylene")
+
+    def test_pagina_status_do_prefixo_mantem_prefixo_nos_forms(self):
+        self.add_second_account()
+        status, body = self.call(
+            "GET", "/conta/gleicylene/?token=status-tok")
+        self.assertEqual(status, 200)
+        self.assertIn("/conta/gleicylene/login/qr", body)
+        self.assertIn('href="/conta/gleicylene/?token=status-tok"', body)
+
+    def test_register_inbox_pelo_prefixo_nao_sobrescreve_padrao(self):
+        account, _ = self.add_second_account()
+        self.store.save_registered_inbox("inbox-padrao", "segredo-padrao")
+        status, body = self.call(
+            "POST", "/conta/gleicylene/register-inbox",
+            {"identifier": "inbox-nova-dela", "secret": "segredo-novo"},
+            headers={"Authorization": "Bearer status-tok"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["account_id"], account["id"])
+        self.assertEqual(self.store.registered_inbox()["identifier"],
+                         "inbox-padrao")
+        second = self.manager.get_worker(account["id"])
+        self.assertEqual(second.effective_inbox_identifier(),
+                         "inbox-nova-dela")
+
+    def test_sessao_inexistente_erro_claro_sem_cair_na_padrao(self):
+        self.add_second_account()
+        self.store.save_registered_inbox("inbox-padrao", "segredo-padrao")
+        for method, path, payload in (
+                ("GET", "/conta/errada/login?token=status-tok", None),
+                ("GET", "/conta/errada/?token=status-tok", None),
+                ("POST", "/conta/errada/login/qr?token=status-tok", {}),
+                ("POST", "/conta/errada/register-inbox",
+                 {"identifier": "x", "secret": "y"}),
+                ("POST", "/register-inbox?session_name=errada",
+                 {"identifier": "x", "secret": "y"}),
+                ("POST", "/conta/errada/webhook/chatwoot", {})):
+            status, body = self.call(
+                method, path, payload,
+                headers={"Authorization": "Bearer status-tok"})
+            self.assertEqual(status, 404, (method, path, body))
+            self.assertEqual(body["error"], "account_not_found")
+        # Nada foi cadastrado na padrão pelo caminho errado.
+        self.assertEqual(self.store.registered_inbox()["identifier"],
+                         "inbox-padrao")
+        self.assertEqual(self.tiktoks["default"].qr_requests, 0)
+
+    def test_sem_prefixo_continua_conta_padrao(self):
+        self.add_second_account()
+        status, body = self.call(
+            "POST", "/register-inbox",
+            {"identifier": "inbox-padrao", "secret": "segredo-padrao"},
+            headers={"Authorization": "Bearer status-tok"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["account_id"],
+                         self.store.default_account_id)
+        self.assertEqual(self.store.registered_inbox()["identifier"],
+                         "inbox-padrao")
 
 
 class TestMigracaoChavesCompostas(unittest.TestCase):

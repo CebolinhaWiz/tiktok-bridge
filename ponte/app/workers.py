@@ -172,14 +172,23 @@ class WorkerManager:
     def register_inbox(self, identifier, secret, webhook_url=None,
                        inbox_name=None, account_id=None, session_name=None):
         """POST /register-inbox roteado: sem conta indicada, é a padrão
-        (legado). Com account_id/session_name, grava na conexão daquela
-        conta (criando uma ativa se ainda não houver) sem tocar na
-        caixa da conta padrão."""
+        (legado). Com account_id/session_name (ou prefixo
+        /conta/<sessão> na URL), grava na conexão daquela conta
+        (criando uma ativa se ainda não houver) sem tocar na caixa da
+        conta padrão. Conta indicada inexistente levanta LookupError:
+        sessão digitada errada nunca cai na padrão em silêncio."""
         account = None
         if account_id:
-            account = self.store.get_account(int(account_id))
+            try:
+                account = self.store.get_account(int(account_id))
+            except (TypeError, ValueError):
+                account = None
+            if account is None:
+                raise LookupError(account_id)
         elif session_name:
             account = self.store.get_account_by_session(session_name)
+            if account is None:
+                raise LookupError(session_name)
         if account is None or account["id"] == self.store.default_account_id:
             service = self.default_worker
             service.register_inbox(identifier, secret, webhook_url,
