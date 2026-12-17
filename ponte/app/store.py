@@ -125,6 +125,13 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_status_retry
     ON events (status, next_retry_at);
+CREATE TABLE IF NOT EXISTS api_idempotency (
+    account_id INTEGER NOT NULL REFERENCES tiktok_accounts(id),
+    idempotency_key TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, idempotency_key)
+);
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     actor TEXT NOT NULL DEFAULT '',
@@ -428,6 +435,262 @@ class Store:
             "webhook_url": self.get_state("inbox_webhook_url") or "",
             "inbox_name": self.get_state("inbox_name") or "",
         }
+
+    # -- API v1 -----------------------------------------------------------
+
+    def audit(self, actor, action, entity_type="", entity_id="", details=""):
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO audit_logs (actor, action, entity_type,"
+                " entity_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (actor, action, entity_type, str(entity_id), details, _now()))
+            self._conn.commit()
+
+    def create_api_key(self, name, key_hash, scopes):
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO api_keys (name, key_hash, scopes, created_at)"
+                " VALUES (?, ?, ?, ?)", (name, key_hash, scopes, _now()))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def authenticate_api_key(self, key_hash):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, name, scopes FROM api_keys"
+                " WHERE key_hash = ? AND revoked_at IS NULL",
+                (key_hash,)).fetchone()
+            if not row:
+                return None
+            self._conn.execute(
+                "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
+                (_now(), row[0]))
+            self._conn.commit()
+            return {"id": row[0], "name": row[1],
+                    "scopes": [x for x in row[2].split(",") if x]}
+
+    def list_api_keys(self):
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, name, scopes, last_used_at, revoked_at, created_at"
+                " FROM api_keys ORDER BY id").fetchall()
+            return [{"id": r[0], "name": r[1],
+                     "scopes": [x for x in r[2].split(",") if x],
+                     "last_used_at": r[3], "revoked_at": r[4],
+                     "created_at": r[5]} for r in rows]
+
+    def revoke_api_key(self, key_id):
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE api_keys SET revoked_at = ?"
+                " WHERE id = ? AND revoked_at IS NULL", (_now(), key_id))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _account_dict(r):
+        return {"id": r[0], "name": r[1], "username": r[2],
+                "session_name": r[3], "status": r[4], "proxy_url": r[5],
+                "last_connected_at": r[6], "last_error": r[7],
+                "created_at": r[8], "updated_at": r[9]}
+
+    _ACCOUNT_COLS = ("id, name, username, session_name, status, proxy_url,"
+                     " last_connected_at, last_error, created_at, updated_at")
+
+    def list_accounts(self):
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._ACCOUNT_COLS} FROM tiktok_accounts"
+                " ORDER BY id").fetchall()
+            return [self._account_dict(r) for r in rows]
+
+    def get_account(self, account_id):
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._ACCOUNT_COLS} FROM tiktok_accounts"
+                " WHERE id = ?", (account_id,)).fetchone()
+            return self._account_dict(row) if row else None
+
+    def create_account(self, data):
+        now = _now()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO tiktok_accounts (name, username, session_name,"
+                " proxy_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (data.get("name", ""), data.get("username", ""),
+                 data["session_name"], data.get("proxy_url", ""), now, now))
+            self._conn.commit()
+            return self.get_account(cur.lastrowid)
+
+    def update_account(self, account_id, data):
+        fields = [f for f in ("name", "username", "session_name", "proxy_url")
+                  if f in data]
+        if not fields:
+            return self.get_account(account_id)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tiktok_accounts SET "
+                + ", ".join(f"{f} = ?" for f in fields)
+                + ", updated_at = ? WHERE id = ?",
+                [data[f] for f in fields] + [_now(), account_id])
+            self._conn.commit()
+            return self.get_account(account_id)
+
+    def delete_account(self, account_id):
+        with self._lock:
+            used = self._conn.execute(
+                "SELECT 1 FROM chatwoot_connections"
+                " WHERE tiktok_account_id = ?", (account_id,)).fetchone()
+            if used:
+                return False
+            cur = self._conn.execute(
+                "DELETE FROM tiktok_accounts WHERE id = ?", (account_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _connection_dict(r):
+        return {"id": r[0], "tiktok_account_id": r[1], "name": r[2],
+                "base_url": r[3], "has_inbox_identifier": bool(r[4]),
+                "inbox_name": r[5], "webhook_url": r[6],
+                "has_secret": bool(r[7]), "active": bool(r[8]),
+                "created_at": r[9], "updated_at": r[10]}
+
+    _CONN_COLS = ("id, tiktok_account_id, name, base_url, inbox_identifier,"
+                  " inbox_name, webhook_url, secret_encrypted, active,"
+                  " created_at, updated_at")
+
+    def list_connections(self, account_id=None):
+        with self._lock:
+            if account_id:
+                rows = self._conn.execute(
+                    f"SELECT {self._CONN_COLS} FROM chatwoot_connections"
+                    " WHERE tiktok_account_id = ? ORDER BY id",
+                    (account_id,)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT {self._CONN_COLS} FROM chatwoot_connections"
+                    " ORDER BY id").fetchall()
+            return [self._connection_dict(r) for r in rows]
+
+    def get_connection(self, connection_id):
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT {self._CONN_COLS} FROM chatwoot_connections"
+                " WHERE id = ?", (connection_id,)).fetchone()
+            return self._connection_dict(row) if row else None
+
+    def _secret_encrypted(self, data):
+        secret = data.get("secret")
+        if not secret:
+            return None
+        if not self._master_key:
+            raise ValueError("master_key_required")
+        return encrypt_secret(self._master_key, str(secret))
+
+    def create_connection(self, data):
+        now = _now()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO chatwoot_connections (tiktok_account_id, name,"
+                " base_url, inbox_identifier, inbox_name, webhook_url,"
+                " secret_encrypted, active, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (data["tiktok_account_id"], data.get("name", ""),
+                 data.get("base_url", ""), data.get("inbox_identifier", ""),
+                 data.get("inbox_name", ""), data.get("webhook_url", ""),
+                 self._secret_encrypted(data),
+                 1 if data.get("active", True) else 0, now, now))
+            self._conn.commit()
+            return self.get_connection(cur.lastrowid)
+
+    def update_connection(self, connection_id, data):
+        fields = [f for f in ("tiktok_account_id", "name", "base_url",
+                              "inbox_identifier", "inbox_name", "webhook_url")
+                  if f in data]
+        values = [data[f] for f in fields]
+        if "active" in data:
+            fields.append("active"); values.append(1 if data["active"] else 0)
+        if data.get("secret"):
+            fields.append("secret_encrypted")
+            values.append(self._secret_encrypted(data))
+        if not fields:
+            return self.get_connection(connection_id)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE chatwoot_connections SET "
+                + ", ".join(f"{f} = ?" for f in fields)
+                + ", updated_at = ? WHERE id = ?",
+                values + [_now(), connection_id])
+            self._conn.commit()
+            return self.get_connection(connection_id)
+
+    def delete_connection(self, connection_id):
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM chatwoot_connections WHERE id = ?",
+                (connection_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def create_event(self, type_, payload, account_id=None,
+                     connection_id=None, status="pending"):
+        import json as _json
+        now = _now()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO events (account_id, connection_id, type, payload,"
+                " status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account_id, connection_id, type_,
+                 _json.dumps(payload), status, now, now))
+            self._conn.commit()
+            return cur.lastrowid
+
+    def list_events(self, account_id=None, connection_id=None, type_=None,
+                    status=None, limit=50):
+        import json as _json
+        clauses, values = [], []
+        for col, val in (("account_id", account_id),
+                         ("connection_id", connection_id),
+                         ("type", type_), ("status", status)):
+            if val not in (None, ""):
+                clauses.append(f"{col} = ?"); values.append(val)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, account_id, connection_id, type, payload, status,"
+                " attempts, last_error, created_at, updated_at FROM events"
+                + where + " ORDER BY id DESC LIMIT ?",
+                values + [max(1, min(int(limit), 200))]).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    payload = _json.loads(r[4])
+                except ValueError:
+                    payload = {}
+                out.append({"id": r[0], "account_id": r[1],
+                            "connection_id": r[2], "type": r[3],
+                            "payload": payload, "status": r[5],
+                            "attempts": r[6], "last_error": r[7],
+                            "created_at": r[8], "updated_at": r[9]})
+            return out
+
+    def get_idempotent(self, account_id, key):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response FROM api_idempotency"
+                " WHERE account_id = ? AND idempotency_key = ?",
+                (account_id, key)).fetchone()
+            return row[0] if row else None
+
+    def save_idempotent(self, account_id, key, response_json):
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO api_idempotency (account_id,"
+                " idempotency_key, response, created_at) VALUES (?, ?, ?, ?)",
+                (account_id, key, response_json, _now()))
+            self._conn.commit()
+
 
     def close(self):
         with self._lock:

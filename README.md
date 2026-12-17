@@ -102,6 +102,7 @@ completo, com os nomes exatos dos botões do Portainer, está no
 | `.env.example` | Variáveis — referência para preencher na tela da stack |
 | `DEPLOY.md` | Passo a passo do deploy no Portainer |
 | `COMO-USAR.md` | Para ela: relogar, captcha, limites, desligar |
+| `API.md` | REST API v1: chaves, contas, conexões, envio, eventos |
 
 ## Código da ponte (`ponte/app/`)
 
