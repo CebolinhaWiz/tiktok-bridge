@@ -26,7 +26,7 @@ from app.chatwoot import ChatwootClient, encode_multipart  # noqa: E402
 from app.config import Config  # noqa: E402
 from app.server import BridgeHTTPServer, verify_signature  # noqa: E402
 from app.service import BridgeService  # noqa: E402
-from app.store import Store  # noqa: E402
+from app.store import Store, decrypt_secret, encrypt_secret  # noqa: E402
 from app.tiksocket_client import parse_sse_lines  # noqa: E402
 
 
@@ -950,6 +950,113 @@ class TestLoginJson(unittest.TestCase):
         status, _, data = _http("GET", port, "/login/screenshot")
         self.assertEqual(status, 401)
         self.assertEqual(json.loads(data), {"error": "unauthorized"})
+
+
+class TestMigracaoMultiConta(unittest.TestCase):
+    """Banco no formato antigo ganha o alicerce multi-conta sem perder
+    dados e sem mudar o fluxo single-account."""
+
+    MASTER = "ab" * 32  # hex de 32 bytes, como openssl rand -hex 32
+
+    def _banco_antigo(self):
+        import sqlite3
+
+        path = os.path.join(tempfile.mkdtemp(), "bridge.db")
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE delivered (kind TEXT NOT NULL, tiktok_id TEXT NOT NULL,
+                chatwoot_message_id INTEGER, created_at TEXT NOT NULL,
+                PRIMARY KEY (kind, tiktok_id));
+            CREATE TABLE conversations (tiktok_chat_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL, display_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL);
+            CREATE TABLE comment_conversations (
+                tiktok_comment_id TEXT PRIMARY KEY, display_id INTEGER NOT NULL,
+                post_id TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE display_map (display_id INTEGER PRIMARY KEY,
+                source_id TEXT NOT NULL);
+            CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO delivered VALUES ('dm', 'm1', 10, '2026-12-17 13:00:00');
+            INSERT INTO conversations VALUES ('chat1', 'src1', 7,
+                '2026-12-17 13:00:00');
+            INSERT INTO state VALUES ('inbox_identifier', 'IDENT1');
+            INSERT INTO state VALUES ('inbox_secret', 'segredo-da-caixa');
+            INSERT INTO state VALUES ('inbox_name', 'tiktok');
+            """
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_migra_preservando_dados_e_criando_padrao(self):
+        import sqlite3
+
+        path = self._banco_antigo()
+        store = Store(path, account_session="default",
+                      chatwoot_url="https://chatwoot.exemplo",
+                      master_key=self.MASTER)
+        # Fluxo atual intacto.
+        self.assertTrue(store.was_delivered("dm", "m1"))
+        self.assertEqual(store.get_conversation("chat1"), 7)
+        self.assertEqual(store.registered_inbox()["identifier"], "IDENT1")
+        store.close()
+
+        conn = sqlite3.connect(path)
+        tabelas = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        for tabela in ("tiktok_accounts", "chatwoot_connections", "api_keys",
+                       "webhook_endpoints", "events", "audit_logs"):
+            self.assertIn(tabela, tabelas)
+        conta = conn.execute(
+            "SELECT id, session_name FROM tiktok_accounts").fetchall()
+        self.assertEqual(len(conta), 1)
+        conexao = conn.execute(
+            "SELECT tiktok_account_id, base_url, inbox_identifier,"
+            " secret_encrypted FROM chatwoot_connections").fetchall()
+        self.assertEqual(len(conexao), 1)
+        self.assertEqual(conexao[0][0], conta[0][0])
+        self.assertEqual(conexao[0][1], "https://chatwoot.exemplo")
+        self.assertEqual(conexao[0][2], "IDENT1")
+        # Secret gravado criptografado, nunca em texto puro.
+        self.assertNotIn("segredo-da-caixa", conexao[0][3])
+        self.assertEqual(decrypt_secret(self.MASTER, conexao[0][3]),
+                         "segredo-da-caixa")
+        # Dados antigos ganharam account_id/connection_id padrão.
+        self.assertEqual(
+            conn.execute("SELECT account_id, connection_id FROM delivered")
+            .fetchone(), (conta[0][0], 1))
+        conn.close()
+
+    def test_migracao_idempotente_e_sem_chave_mestra(self):
+        path = self._banco_antigo()
+        Store(path).close()
+        store = Store(path)  # segunda abertura não duplica nada
+        import sqlite3
+
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM tiktok_accounts").fetchone()[0], 1)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM chatwoot_connections").fetchone()[0], 1)
+        # Sem BRIDGE_MASTER_KEY, secret_encrypted fica NULL.
+        self.assertIsNone(conn.execute(
+            "SELECT secret_encrypted FROM chatwoot_connections")
+            .fetchone()[0])
+        conn.close()
+        # Cadastro novo continua funcionando e espelha na conexão.
+        store.save_registered_inbox("IDENT2", "outro-segredo", "", "tiktok")
+        self.assertEqual(store.registered_inbox()["identifier"], "IDENT2")
+        store.close()
+
+    def test_criptografia_roundtrip_e_adulteracao(self):
+        gravado = encrypt_secret(self.MASTER, "segredo")
+        self.assertEqual(decrypt_secret(self.MASTER, gravado), "segredo")
+        with self.assertRaises(ValueError):
+            decrypt_secret("cd" * 32, gravado)
+        adulterado = gravado[:-4] + "AAAA"
+        with self.assertRaises(ValueError):
+            decrypt_secret(self.MASTER, adulterado)
 
 
 if __name__ == "__main__":
