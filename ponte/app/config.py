@@ -23,6 +23,10 @@ class Config:
         self.bridge_host = values.get("BRIDGE_HOST", "0.0.0.0")
         self.bridge_port = int(values.get("BRIDGE_PORT", "8080"))
         self.bridge_status_token = values.get("BRIDGE_STATUS_TOKEN", "")
+        # Chave mestra que criptografa segredos de conexão no banco
+        # (multi-conta). Opcional neste PR: sem ela, o secret segue só
+        # na tabela state, como no fluxo atual.
+        self.bridge_master_key = values.get("BRIDGE_MASTER_KEY", "")
         self.data_dir = values.get("BRIDGE_DATA_DIR", "/data")
         self.comment_poll_seconds = int(values.get("COMMENT_POLL_SECONDS", "300"))
         self.comment_block_words = values.get("COMMENT_BLOCK_WORDS", "")

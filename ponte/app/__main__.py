@@ -34,7 +34,12 @@ def main():
         sys.exit(2)
     logging.getLogger().setLevel(config.log_level)
 
-    store = Store(config.sqlite_path)
+    store = Store(
+        config.sqlite_path,
+        account_session=config.tiktok_account,
+        chatwoot_url=config.chatwoot_url,
+        master_key=config.bridge_master_key,
+    )
     tiktok = TikSocketClient(config.tiksocket_url, config.tiksocket_token, config.tiktok_account)
     chatwoot = ChatwootClient(config.chatwoot_url, config.chatwoot_inbox_identifier)
     service = BridgeService(config, store, tiktok, chatwoot)
