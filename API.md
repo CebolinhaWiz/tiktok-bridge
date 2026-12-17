@@ -94,3 +94,20 @@ corpo) grava identifier/secret só na conexão dela, sem tocar na
 caixa da conta padrão. DM/comentário de cada conta cai na conexão
 dela, e a resposta do Chatwoot volta pela conta certa (roteamento
 pelo secret que assinou o webhook + `tiktok_account_id` da conversa).
+
+### URL por conta (caixa TikTok Lite da segunda pessoa)
+
+Na caixa TikTok Lite dela, a URL da ponte leva o prefixo da sessão
+dela, com o mesmo token de status:
+
+```
+https://<host-da-ponte>/conta/gleicylene
+```
+
+O prefixo `/conta/<session_name>` roteia página de status, login
+(QR, código, screenshot) e o cadastro automático da caixa
+(`POST /conta/gleicylene/register-inbox`) para aquela conta — é
+assim que a ponte sabe qual caixa é dela, sem campo novo no
+Chatwoot. A URL sem prefixo continua sendo a conta padrão. Sessão
+inexistente no prefixo (ou indicada no cadastro) devolve
+`404 account_not_found`: nunca cai na conta padrão em silêncio.
