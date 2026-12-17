@@ -111,3 +111,15 @@ assim que a ponte sabe qual caixa é dela, sem campo novo no
 Chatwoot. A URL sem prefixo continua sendo a conta padrão. Sessão
 inexistente no prefixo (ou indicada no cadastro) devolve
 `404 account_not_found`: nunca cai na conta padrão em silêncio.
+
+### Painel visual
+
+`https://<host-da-ponte>/painel` — login pelo token de status uma vez
+(cookie de sessão com HMAC do token; o token não vai na URL nem no
+cookie). Telas: contas (card por conta com estado do TikTok, caixa
+ligada ou "nenhuma caixa cadastrada ainda" e aviso de comentários
+502), Nova conta, conta aberta (QR/código, URL por conta para copiar
+e eventos recentes), eventos e chaves de API (criar com escopos —
+mostrada uma vez — e revogar). A sessão do painel também abre a
+página de status `/conta/<sessão>/` sem token na URL. Sem
+`BRIDGE_STATUS_TOKEN` configurado o painel fica fechado.

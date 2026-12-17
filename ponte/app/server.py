@@ -21,6 +21,9 @@ Rotas:
   prefixo (ou indicada no cadastro) dá 404 account_not_found — nunca
   cai na conta padrão em silêncio.
 - /api/v1/*               -> REST API (app/api.py, Bearer API key)
+- /painel                 -> painel visual (app/panel.py): login pelo
+  token uma vez (cookie de sessão, token fora da URL), contas, conta
+  aberta (QR/URL/eventos), eventos e chaves de API
 
 O webhook é autenticado pela assinatura HMAC do Chatwoot:
   X-Chatwoot-Signature: sha256=<HMAC-SHA256(secret, "<timestamp>.<corpo>")>
@@ -35,12 +38,15 @@ import hashlib
 import hmac
 import html
 import json
+import re
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .api import Api
+from . import panel
 
 _SIGNATURE_TOLERANCE_SECONDS = 300
 
@@ -134,22 +140,27 @@ class BridgeHTTPServer:
 
             # -- helpers -------------------------------------------------
 
-            def _send(self, status, body, content_type="text/html; charset=utf-8"):
+            def _send(self, status, body, content_type="text/html; charset=utf-8",
+                      headers=None):
                 if isinstance(body, str):
                     body = body.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
 
             def _send_json(self, status, payload):
                 self._send(status, json.dumps(payload), "application/json")
 
-            def _redirect(self, location):
+            def _redirect(self, location, headers=None):
                 self.send_response(303)
                 self.send_header("Location", location)
                 self.send_header("Content-Length", "0")
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
 
             def _read_body(self):
@@ -163,11 +174,21 @@ class BridgeHTTPServer:
                 query = parse_qs(urlparse(self.path).query)
                 given = (query.get("token") or [""])[0]
                 auth = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-                return bool(given and given == token) or bool(auth and auth == token)
+                if given and hmac.compare_digest(given, token):
+                    return True
+                if auth and hmac.compare_digest(auth, token):
+                    return True
+                # Sessão do painel: cookie com HMAC do token, sem token
+                # na URL (o link da conta pode ir sem segredo).
+                return panel.session_ok(token, self.headers.get("Cookie", ""))
 
             def _token_suffix(self, account_id=None):
                 parts = []
-                if self.config_status_token:
+                # Com sessão do painel (cookie), os forms não carregam
+                # mais o token na URL.
+                if self.config_status_token and not panel.session_ok(
+                        self.config_status_token,
+                        self.headers.get("Cookie", "")):
                     parts.append(f"token={self.config_status_token}")
                 if account_id:
                     parts.append(f"account_id={account_id}")
@@ -218,6 +239,9 @@ class BridgeHTTPServer:
                 if parsed.path.startswith("/api/v1"):
                     self._handle_api("GET")
                     return
+                if parsed.path == "/painel" or parsed.path.startswith("/painel/"):
+                    self._handle_panel_get(parsed.path)
+                    return
                 session_name, path = split_account_prefix(parsed.path)
                 if path == "/health" and not session_name:
                     self._send_json(200, {"status": "ok"})
@@ -247,6 +271,9 @@ class BridgeHTTPServer:
                 if parsed.path.startswith("/api/v1"):
                     self._handle_api("POST")
                     return
+                if parsed.path == "/painel" or parsed.path.startswith("/painel/"):
+                    self._handle_panel_post(parsed.path)
+                    return
                 session_name, path = split_account_prefix(parsed.path)
                 if path == "/webhook/chatwoot":
                     self._handle_webhook(session_name)
@@ -256,6 +283,185 @@ class BridgeHTTPServer:
                     return
                 if path in ("/login/code", "/login/tap", "/login/press", "/login/qr", "/login/email"):
                     self._handle_login_action(path, session_name)
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            # -- painel visual -------------------------------------------
+
+            def _panel_secure(self):
+                return (self.headers.get("X-Forwarded-Proto", "")
+                        .split(",")[0].strip() == "https")
+
+            def _panel_authed(self):
+                return panel.session_ok(
+                    self.config_status_token,
+                    self.headers.get("Cookie", ""))
+
+            def _panel_guard(self):
+                """True se pode seguir; senão já respondeu (login)."""
+                if not self.config_status_token:
+                    self._send(503, panel.render_login(
+                        "BRIDGE_STATUS_TOKEN não configurado nesta ponte; "
+                        "o painel fica fechado sem ele."))
+                    return False
+                if not self._panel_authed():
+                    self._send(401, panel.render_login())
+                    return False
+                return True
+
+            def _panel_account_data(self, account):
+                data = dict(account)
+                store = service.store
+                connections = store.list_connections(account["id"])
+                connection = next(
+                    (c for c in connections if c.get("active")),
+                    connections[0] if connections else None)
+                worker = None
+                if manager:
+                    worker = manager.get_worker(account["id"])
+                elif account["id"] == store.default_account_id:
+                    worker = service
+                identifier = ""
+                if worker is not None:
+                    identifier = worker.effective_inbox_identifier()
+                elif connection:
+                    raw = store.get_connection_raw(connection["id"]) or {}
+                    if raw.get("tiktok_account_id") == account["id"]:
+                        identifier = raw.get("inbox_identifier") or ""
+                inbox_name = (connection or {}).get("inbox_name") or ""
+                if identifier:
+                    masked = panel.mask_identifier(identifier)
+                    data["inbox_label"] = (
+                        f"{inbox_name} ({masked})" if inbox_name else masked)
+                else:
+                    data["inbox_label"] = ""
+                data["comments_502"] = bool(worker) and any(
+                    "502" in line and "coment" in line.lower()
+                    for line in worker.recent_lines)
+                data["_worker"] = worker
+                return data
+
+            def _panel_accounts(self):
+                return [self._panel_account_data(a)
+                        for a in service.store.list_accounts()]
+
+            def _handle_panel_get(self, path):
+                if not self._panel_guard():
+                    return
+                if path in ("/painel", "/painel/"):
+                    self._send(200, panel.render_accounts(
+                        self._panel_accounts()))
+                    return
+                if path == "/painel/eventos":
+                    self._send(200, panel.render_events(
+                        service.store.list_events(limit=50)))
+                    return
+                if path == "/painel/chaves":
+                    self._send(200, panel.render_keys(
+                        service.store.list_api_keys()))
+                    return
+                match = re.fullmatch(r"/painel/contas/(\d+)", path)
+                if match:
+                    account = service.store.get_account(int(match.group(1)))
+                    if not account:
+                        self._send(404, panel.render_accounts(
+                            self._panel_accounts(),
+                            error="Conta não encontrada."))
+                        return
+                    data = self._panel_account_data(account)
+                    worker = data.pop("_worker", None)
+                    view = {}
+                    if worker is not None:
+                        try:
+                            view = worker.login_display() or {}
+                        except Exception as exc:  # noqa: BLE001
+                            view = {"error": str(exc)}
+                    scheme = ("https" if self._panel_secure() else "http")
+                    host = self.headers.get("Host", "")
+                    account_url = (
+                        f"{scheme}://{host}/conta/"
+                        f"{quote(account['session_name'], safe='')}")
+                    self._send(200, panel.render_account(
+                        data, view,
+                        service.store.list_events(
+                            account_id=account["id"], limit=20),
+                        account_url))
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def _handle_panel_post(self, path):
+                body = self._read_body()
+                form = parse_qs(body.decode("utf-8", "replace"))
+                if path == "/painel/login":
+                    token = self.config_status_token
+                    given = (form.get("token") or [""])[0]
+                    if not token:
+                        self._send(503, panel.render_login(
+                            "BRIDGE_STATUS_TOKEN não configurado nesta "
+                            "ponte; o painel fica fechado sem ele."))
+                        return
+                    if not given or not hmac.compare_digest(given, token):
+                        self._send(401, panel.render_login(
+                            "Token não confere."))
+                        return
+                    self._redirect("/painel", headers={
+                        "Set-Cookie": panel.cookie_header(
+                            token, secure=self._panel_secure())})
+                    return
+                if not self._panel_guard():
+                    return
+                if path == "/painel/sair":
+                    self._redirect("/painel", headers={
+                        "Set-Cookie": panel.clear_cookie_header(
+                            secure=self._panel_secure())})
+                    return
+                if path == "/painel/contas":
+                    session = (form.get("session_name") or [""])[0].strip()
+                    if not session or not re.fullmatch(r"[\w.-]+", session):
+                        self._send(400, panel.render_accounts(
+                            self._panel_accounts(),
+                            error="Nome de sessão inválido (letras, "
+                                  "números, ponto, hífen e underline)."))
+                        return
+                    try:
+                        account = service.store.create_account({
+                            "name": "", "username": "",
+                            "session_name": session, "proxy_url": ""})
+                    except sqlite3.IntegrityError:
+                        self._send(409, panel.render_accounts(
+                            self._panel_accounts(),
+                            error="Já existe uma conta com essa sessão."))
+                        return
+                    service.store.audit("painel", "account.created",
+                                        "tiktok_account", account["id"])
+                    if manager:
+                        manager.sync()
+                    self._redirect(f"/painel/contas/{account['id']}")
+                    return
+                if path == "/painel/chaves":
+                    scopes = [s for s in form.get("scopes") or []
+                              if s in panel.SCOPES]
+                    if not scopes:
+                        self._send(400, panel.render_keys(
+                            service.store.list_api_keys(),
+                            error="Escolha pelo menos um escopo."))
+                        return
+                    key = panel.new_api_key()
+                    key_id = service.store.create_api_key(
+                        (form.get("name") or [""])[0].strip(),
+                        panel.hash_api_key(key), ",".join(scopes))
+                    service.store.audit("painel", "api_key.created",
+                                        "api_key", key_id)
+                    self._send(201, panel.render_keys(
+                        service.store.list_api_keys(), created_key=key))
+                    return
+                match = re.fullmatch(r"/painel/chaves/(\d+)/revogar", path)
+                if match:
+                    key_id = int(match.group(1))
+                    if service.store.revoke_api_key(key_id):
+                        service.store.audit("painel", "api_key.revoked",
+                                            "api_key", key_id)
+                    self._redirect("/painel/chaves")
                     return
                 self._send_json(404, {"error": "not_found"})
 
