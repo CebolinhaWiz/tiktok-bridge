@@ -315,8 +315,8 @@ class Store:
         for table, (cols, ddl) in self._COMPOSITE.items():
             pk = [r[1] for r in self._conn.execute(
                 f"PRAGMA table_info({table})").fetchall() if r[5]]
-            if len(pk) >= 2:
-                continue  # já é composta
+            if "account_id" in pk or "connection_id" in pk:
+                continue  # já é composta por conta/conexão
             self._conn.execute(ddl)
             self._conn.execute(
                 f"INSERT OR IGNORE INTO {table}_new ({cols})"
