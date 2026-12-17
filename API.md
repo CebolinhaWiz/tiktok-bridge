@@ -29,6 +29,9 @@ curl -X POST https://<host>/api/v1/api-keys \
 | GET/POST | `/accounts` | accounts:read/write |
 | GET/PATCH/DELETE | `/accounts/{id}` | accounts:read/write |
 | POST | `/accounts/{id}/messages` | messages:send |
+| GET | `/accounts/{id}/login` | accounts:write (estado + QR) |
+| POST | `/accounts/{id}/login/qr` `/code` `/email` `/press` `/tap` | accounts:write |
+| GET | `/accounts/{id}/login/screenshot` | accounts:write (base64) |
 | GET/POST | `/connections` (`?account_id=`) | connections:read/write |
 | GET/PATCH/DELETE | `/connections/{id}` | connections:read/write |
 | POST | `/connections/{id}/test` | connections:read |
@@ -51,6 +54,43 @@ curl -X POST https://<host>/api/v1/accounts/1/messages \
 ```
 
 Repetir com a mesma `Idempotency-Key` devolve a mesma resposta sem
-reenviar. Hoje só a conta da sessão ativa (`TIKTOK_ACCOUNT`) envia;
-conta cadastrada sem worker devolve `409 account_not_connected` até os
-workers multi-conta entrarem.
+reenviar. O envio sai pela conta do `{id}` — cada conta tem sessão e
+worker próprios.
+
+## Segunda conta (workers multi-conta)
+
+Até `BRIDGE_MAX_ACCOUNTS` contas (padrão 5) têm worker simultâneo;
+acima disso, login/envio devolvem `409 account_limit_reached`.
+`BRIDGE_MASTER_KEY` é obrigatória para gravar o secret da caixa das
+contas extras. Fluxo para conectar outra pessoa sem derrubar a
+conta padrão:
+
+```bash
+# 1) cria a conta (session_name é o nome da sessão no TikSocket)
+curl -X POST https://<host>/api/v1/accounts \
+  -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \
+  -d '{"name":"Gleicylene","session_name":"gleicylene"}'
+
+# 2) cria a conexão com a caixa TikTok Lite dela no Chatwoot
+curl -X POST https://<host>/api/v1/connections \
+  -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \
+  -d '{"tiktok_account_id":2,"base_url":"https://<chatwoot>",
+       "inbox_identifier":"<identifier>","secret":"<secret>"}'
+
+# 3) login dela (QR na resposta; código se o TikTok pedir)
+curl https://<host>/api/v1/accounts/2/login -H "Authorization: Bearer <api_key>"
+curl -X POST https://<host>/api/v1/accounts/2/login/qr \
+  -H "Authorization: Bearer <api_key>"
+curl -X POST https://<host>/api/v1/accounts/2/login/code \
+  -H "Authorization: Bearer <api_key>" -H "Content-Type: application/json" \
+  -d '{"code":"123456"}'
+```
+
+Login exige escopo `accounts:write` (o QR é credencial). Também dá
+para logar pela página de status com `?account_id=2`. O cadastro
+automático da caixa aceita a conta indicada:
+`POST /register-inbox?session_name=gleicylene` (ou `account_id` no
+corpo) grava identifier/secret só na conexão dela, sem tocar na
+caixa da conta padrão. DM/comentário de cada conta cai na conexão
+dela, e a resposta do Chatwoot volta pela conta certa (roteamento
+pelo secret que assinou o webhook + `tiktok_account_id` da conversa).

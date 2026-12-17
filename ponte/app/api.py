@@ -8,12 +8,14 @@ messages:send, events:read e admin (tudo).
 Bootstrap: o BRIDGE_STATUS_TOKEN funciona como admin para criar a
 primeira chave (POST /api/v1/api-keys). Depois disso, use a chave.
 
-Envio de mensagem: hoje só a conta da sessão atual do TikSocket
-(TIKTOK_ACCOUNT) envia de verdade; conta cadastrada mas sem worker
-devolve 409 account_not_connected — o cadastro já fica pronto para os
-workers multi-conta. Idempotency-Key evita reenvio em retry do cliente.
+Workers multi-conta: cada conta tem sessão TikSocket e worker
+próprios (até BRIDGE_MAX_ACCOUNTS simultâneos). Login por conta em
+/accounts/{id}/login (QR/código) e envio pela conta certa em
+/accounts/{id}/messages. Conta acima do limite devolve
+409 account_limit_reached. Idempotency-Key evita reenvio em retry.
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -35,10 +37,36 @@ def _hash_key(key):
 
 
 class Api:
-    def __init__(self, config, service):
+    def __init__(self, config, service, manager=None):
         self.config = config
         self.service = service
+        self.manager = manager
         self.store = service.store
+
+    def _sync_workers(self):
+        if self.manager:
+            self.manager.sync()
+
+    def _worker_for(self, account):
+        """(service, erro_dict_ou_None) do worker da conta."""
+        if self.manager:
+            service, error = self.manager.ensure_worker(account["id"])
+            if service:
+                return service, None
+            return None, (409, {"error": error,
+                                "detail": "conta sem worker ativo"
+                                " (limite BRIDGE_MAX_ACCOUNTS)"})
+        if account["session_name"] != self.config.tiktok_account:
+            return None, (409, {"error": "account_not_connected",
+                                "detail": "conta sem worker ativo nesta ponte"})
+        return self.service, None
+
+    def _enrich_account(self, account):
+        if account and self.manager:
+            account = dict(account)
+            account["worker_active"] = self.manager.worker_active(
+                account["id"])
+        return account
 
     # -- autenticação ------------------------------------------------------
 
@@ -85,6 +113,7 @@ class Api:
         if len(parts) > 3 and parts[3].isdigit():
             item_id = int(parts[3])
         action = parts[4] if len(parts) > 4 else ""
+        subaction = parts[5] if len(parts) > 5 else ""
 
         handler = {
             "api-keys": self._api_keys,
@@ -96,7 +125,7 @@ class Api:
             return 404, {"error": "not_found"}
         try:
             return handler(principal, method, item_id, action, query,
-                           headers, payload)
+                           headers, payload, subaction)
         except sqlite3.IntegrityError:
             return 409, {"error": "conflict"}
         except ValueError as exc:
@@ -109,7 +138,7 @@ class Api:
     # -- api keys ------------------------------------------------------------
 
     def _api_keys(self, principal, method, item_id, action, query, headers,
-                  payload):
+                  payload, subaction=""):
         denied = self._require(principal, "admin")
         if denied:
             return denied
@@ -144,17 +173,24 @@ class Api:
     # -- contas ----------------------------------------------------------------
 
     def _accounts(self, principal, method, item_id, action, query, headers,
-                  payload):
+                  payload, subaction=""):
         if action == "messages" and method == "POST" and item_id is not None:
             return self._send_message(principal, item_id, headers, payload)
+        if action == "login" and item_id is not None:
+            return self._account_login(
+                principal, method, item_id, subaction, payload)
         if method == "GET":
             denied = self._require(principal, "accounts:read")
             if denied:
                 return denied
             if item_id is None:
-                return 200, {"data": self.store.list_accounts()}
+                return 200, {"data": [self._enrich_account(a) for a in
+                                      self.store.list_accounts()],
+                             "max_accounts":
+                                 self.config.bridge_max_accounts}
             account = self.store.get_account(item_id)
-            return (200, account) if account else (404, {"error": "not_found"})
+            return ((200, self._enrich_account(account)) if account
+                    else (404, {"error": "not_found"}))
         denied = self._require(principal, "accounts:write")
         if denied:
             return denied
@@ -170,7 +206,9 @@ class Api:
             })
             self.store.audit(principal["name"], "account.created",
                              "tiktok_account", account["id"])
-            return 201, account
+            self._sync_workers()
+            return 201, self._enrich_account(
+                self.store.get_account(account["id"]))
         if method in ("PATCH", "PUT") and item_id is not None:
             if not self.store.get_account(item_id):
                 return 404, {"error": "not_found"}
@@ -180,7 +218,9 @@ class Api:
             if "session_name" in data and not re.fullmatch(
                     r"[\w.-]+", data["session_name"]):
                 return 400, {"error": "invalid_session_name"}
-            return 200, self.store.update_account(item_id, data)
+            updated = self.store.update_account(item_id, data)
+            self._sync_workers()
+            return 200, self._enrich_account(updated)
         if method == "DELETE" and item_id is not None:
             if item_id == self.store.default_account_id:
                 return 409, {"error": "default_account"}
@@ -190,7 +230,64 @@ class Api:
                 return 409, {"error": "account_has_connections"}
             self.store.audit(principal["name"], "account.deleted",
                              "tiktok_account", item_id)
+            self._sync_workers()
             return 200, {"ok": True}
+        return 404, {"error": "not_found"}
+
+    def _account_login(self, principal, method, account_id, subaction,
+                       payload):
+        """Login QR/código da conta, na sessão TikSocket dela.
+
+        Exige accounts:write (o QR é credencial de login). A segunda
+        conta loga aqui enquanto a padrão segue conectada."""
+        denied = self._require(principal, "accounts:write")
+        if denied:
+            return denied
+        account = self.store.get_account(account_id)
+        if not account:
+            return 404, {"error": "not_found"}
+        worker, error = self._worker_for(account)
+        if error:
+            return error
+        try:
+            if method == "GET" and not subaction:
+                view = worker.login_display()
+                return 200, {"account_id": account_id,
+                             "state": view.get("state") or "",
+                             "status": view.get("status") or "",
+                             "profile": view.get("profile") or {},
+                             "qr": view.get("qr") or {},
+                             "prompt": view.get("prompt") or {}}
+            if method == "GET" and subaction == "screenshot":
+                image = worker.tiktok.puzzle_screenshot()
+                return 200, {"account_id": account_id,
+                             "image_base64": base64.b64encode(
+                                 image).decode()}
+            if method == "POST" and subaction == "qr":
+                worker.request_new_qr()
+                return 200, {"ok": True, "account_id": account_id}
+            if method == "POST" and subaction == "code":
+                code = str(payload.get("code") or "").strip()
+                if not code:
+                    return 400, {"error": "missing_code"}
+                worker.tiktok.submit_code(code)
+                return 200, {"ok": True, "account_id": account_id}
+            if method == "POST" and subaction == "email":
+                worker.tap_email_option()
+                return 200, {"ok": True, "account_id": account_id}
+            if method == "POST" and subaction == "press":
+                worker.tiktok.press(int(payload.get("index")))
+                return 200, {"ok": True, "account_id": account_id}
+            if method == "POST" and subaction == "tap":
+                worker.tiktok.tap(
+                    float(payload.get("x", 0.5)), float(payload.get("y", 0.5)),
+                    payload.get("x2"), payload.get("y2"))
+                return 200, {"ok": True, "account_id": account_id}
+        except (TypeError, ValueError):
+            return 400, {"error": "invalid_numbers"}
+        except Exception as exc:  # noqa: BLE001
+            return 502, {"error": "tiktok_login_failed",
+                         "detail": str(exc)[:200]}
         return 404, {"error": "not_found"}
 
     def _send_message(self, principal, account_id, headers, payload):
@@ -209,12 +306,12 @@ class Api:
             saved = self.store.get_idempotent(account_id, idem)
             if saved:
                 return 200, json.loads(saved)
-        if account["session_name"] != self.config.tiktok_account:
-            return 409, {"error": "account_not_connected",
-                         "detail": "conta sem worker ativo nesta ponte"}
+        worker, error = self._worker_for(account)
+        if error:
+            return error
         client_id = str(payload.get("client_id") or uuid.uuid4())
         try:
-            result = self.service.tiktok.send_message(chat_id, text, client_id)
+            result = worker.tiktok.send_message(chat_id, text, client_id)
         except Exception as exc:  # noqa: BLE001
             self.store.create_event(
                 "message.failed",
@@ -235,7 +332,7 @@ class Api:
     # -- conexões ---------------------------------------------------------------
 
     def _connections(self, principal, method, item_id, action, query, headers,
-                     payload):
+                     payload, subaction=""):
         if action == "test" and method == "POST" and item_id is not None:
             denied = self._require(principal, "connections:read")
             if denied:
@@ -279,6 +376,7 @@ class Api:
             })
             self.store.audit(principal["name"], "connection.created",
                              "chatwoot_connection", connection["id"])
+            self._sync_workers()
             return 201, connection
         if method in ("PATCH", "PUT") and item_id is not None:
             if not self.store.get_connection(item_id):
@@ -296,7 +394,9 @@ class Api:
                 data["active"] = bool(payload["active"])
             if payload.get("secret"):
                 data["secret"] = payload["secret"]
-            return 200, self.store.update_connection(item_id, data)
+            updated = self.store.update_connection(item_id, data)
+            self._sync_workers()
+            return 200, updated
         if method == "DELETE" and item_id is not None:
             if item_id == self.store.default_connection_id:
                 return 409, {"error": "default_connection"}
@@ -304,6 +404,7 @@ class Api:
                 return 404, {"error": "not_found"}
             self.store.audit(principal["name"], "connection.deleted",
                              "chatwoot_connection", item_id)
+            self._sync_workers()
             return 200, {"ok": True}
         return 404, {"error": "not_found"}
 
@@ -328,7 +429,7 @@ class Api:
     # -- eventos ------------------------------------------------------------------
 
     def _events(self, principal, method, item_id, action, query, headers,
-                payload):
+                payload, subaction=""):
         if method != "GET" or item_id is not None:
             return 404, {"error": "not_found"}
         denied = self._require(principal, "events:read")
@@ -373,6 +474,21 @@ def openapi_spec():
                                "delete": op("apaga conta", "accounts:write")},
             "/accounts/{id}/messages": {
                 "post": op("envia DM (Idempotency-Key)", "messages:send")},
+            "/accounts/{id}/login": {
+                "get": op("estado/QR do login da conta", "accounts:write")},
+            "/accounts/{id}/login/qr": {
+                "post": op("pede QR novo da conta", "accounts:write")},
+            "/accounts/{id}/login/code": {
+                "post": op("envia codigo de verificacao", "accounts:write")},
+            "/accounts/{id}/login/email": {
+                "post": op("pede codigo por email", "accounts:write")},
+            "/accounts/{id}/login/press": {
+                "post": op("clica botao da verificacao", "accounts:write")},
+            "/accounts/{id}/login/tap": {
+                "post": op("arrasta no quebra-cabeca", "accounts:write")},
+            "/accounts/{id}/login/screenshot": {
+                "get": op("foto do quebra-cabeca (base64)",
+                          "accounts:write")},
             "/connections": {"get": op("lista conexoes", "connections:read"),
                              "post": op("cria conexao", "connections:write")},
             "/connections/{id}": {

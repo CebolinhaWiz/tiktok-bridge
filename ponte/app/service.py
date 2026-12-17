@@ -43,12 +43,24 @@ _FRIENDLY_ERRORS = {
 
 
 class BridgeService:
-    def __init__(self, config, store, tiktok, chatwoot):
+    """Worker de UMA conta TikTok ligada a UMA conexão Chatwoot.
+
+    A conta padrão mantém o comportamento legado (caixa via env ou
+    /register-inbox na tabela state); contas extras leem identifier e
+    secret da própria conexão. Estado, dedupe e mapas são isolados
+    por account_id/connection_id no banco.
+    """
+
+    def __init__(self, config, store, tiktok, chatwoot,
+                 account_id=None, connection_id=None):
         self.config = config
         self.store = store
         self.tiktok = tiktok
         self.chatwoot = chatwoot
-        self.log = logging.getLogger("ponte")
+        self.account_id = account_id or store.default_account_id
+        self.connection_id = connection_id or store.default_connection_id
+        self.is_default = self.account_id == store.default_account_id
+        self.log = logging.getLogger(f"ponte.conta{self.account_id}")
         self.connection = "desconhecido"
         self.last_error = ""
         self.last_dm_at = None
@@ -69,7 +81,10 @@ class BridgeService:
         self._my_username = None
         self._disconnect_alert_sent = False
         self._comments_bootstrapped = (
-            self.store.get_state("comments_bootstrapped") == "1"
+            self.store.get_state(
+                f"comments_bootstrapped:{self.account_id}") == "1"
+            or (self.is_default
+                and self.store.get_state("comments_bootstrapped") == "1")
         )
         self._block_words = [
             word.strip().lower()
@@ -79,28 +94,52 @@ class BridgeService:
 
     # -- cadastro da caixa (endpoint /register-inbox) --------------------
 
+    def _connection_raw(self):
+        if self.is_default:
+            return None
+        return self.store.get_connection_raw(self.connection_id) or {}
+
     def effective_inbox_identifier(self):
-        """Identifier da caixa a usar agora: env primeiro, senão o cadastro
-        feito pelo endpoint. String vazia quando não há caixa nenhuma."""
+        """Identifier da caixa desta conta. Padrão: env primeiro, senão o
+        cadastro legado. Outras contas: o identifier da própria conexão."""
+        if not self.is_default:
+            return (self._connection_raw() or {}).get(
+                "inbox_identifier") or ""
         if self.config.chatwoot_inbox_identifier:
             return self.config.chatwoot_inbox_identifier
         registered = self.store.registered_inbox()
         return (registered or {}).get("identifier") or ""
 
     def effective_webhook_secret(self):
-        """Secret do webhook a usar agora: env primeiro, senão o cadastro
-        feito pelo endpoint. String vazia quando não há caixa nenhuma."""
+        if not self.is_default:
+            return (self._connection_raw() or {}).get("secret") or ""
         if self.config.chatwoot_webhook_secret:
             return self.config.chatwoot_webhook_secret
         registered = self.store.registered_inbox()
         return (registered or {}).get("secret") or ""
 
+    def _source_id(self, kind, key):
+        # Conta padrão mantém o formato histórico; extras ganham prefixo
+        # para não colidir contato se duas contas caírem na mesma caixa.
+        if self.is_default:
+            return f"tiktok-{kind}-{key}"
+        return f"tiktok{self.account_id}-{kind}-{key}"
+
+    def _attrs(self, attrs):
+        merged = dict(attrs)
+        merged["tiktok_account_id"] = str(self.account_id)
+        merged["tiktok_connection_id"] = str(self.connection_id)
+        return merged
+
     def has_inbox(self):
         return bool(self.effective_inbox_identifier())
 
     def register_inbox(self, identifier, secret, webhook_url=None, inbox_name=None):
-        """Grava o cadastro vindo do Chatwoot (POST /register-inbox)."""
-        self.store.save_registered_inbox(identifier, secret, webhook_url, inbox_name)
+        """Grava o cadastro vindo do Chatwoot (POST /register-inbox)
+        na conexão DESTA conta."""
+        self.store.save_registered_inbox(
+            identifier, secret, webhook_url, inbox_name,
+            connection_id=None if self.is_default else self.connection_id)
         label = inbox_name or identifier
         self.note(f"Caixa cadastrada pelo Chatwoot: {label} (identifier {identifier})")
 
@@ -152,6 +191,9 @@ class BridgeService:
             return
         if event == "connection.update":
             connection = (payload or {}).get("connection", "")
+            if connection:
+                self.store.update_account_status(
+                    self.account_id, str(connection))
             if connection == "open":
                 self.connection = "aberto"
                 self.last_error = ""
@@ -214,7 +256,7 @@ class BridgeService:
         msg_id = str(message.get("id") or message.get("server_id") or "")
         if not msg_id:
             return
-        if self.store.was_delivered("dm", msg_id):
+        if self.store.was_delivered("dm", msg_id, self.account_id):
             return
         chat_id = str(chat.get("id") or message.get("chat_id") or "")
         if not chat_id:
@@ -242,7 +284,7 @@ class BridgeService:
             self.note(f"DM {msg_id} aguardando: nenhuma caixa cadastrada ainda")
             return
         peer = chat.get("name") or "TikTok"
-        source_id = f"tiktok-chat-{chat_id}"
+        source_id = self._source_id("chat", chat_id)
         try:
             self.chatwoot.ensure_contact(
                 source_id,
@@ -253,13 +295,18 @@ class BridgeService:
                     "tiktok_username": str(chat.get("name") or ""),
                 },
             )
-            display_id = self.store.get_conversation(chat_id)
+            display_id = self.store.get_conversation(
+                chat_id, self.account_id)
             if not display_id:
                 display_id = self.chatwoot.ensure_conversation(
-                    source_id, {"tiktok_tipo": "dm", "tiktok_chat_id": chat_id}
+                    source_id, self._attrs(
+                        {"tiktok_tipo": "dm", "tiktok_chat_id": chat_id})
                 )
                 if display_id:
-                    self.store.save_conversation(chat_id, source_id, display_id)
+                    self.store.save_conversation(
+                        chat_id, source_id, display_id,
+                        account_id=self.account_id,
+                        connection_id=self.connection_id)
             if not display_id:
                 self.note(f"Não consegui abrir a conversa no Chatwoot (chat {chat_id})")
                 return
@@ -271,7 +318,9 @@ class BridgeService:
                 attachments=attachments or None,
             )
             chatwoot_id = created.get("id") if isinstance(created, dict) else None
-            self.store.mark_delivered("dm", msg_id, chatwoot_id)
+            self.store.mark_delivered(
+                "dm", msg_id, chatwoot_id, account_id=self.account_id,
+                connection_id=self.connection_id)
             self.counters["dm_recebida"] += 1
             self.last_dm_at = self._now()
             self.note(f"DM entregue no Chatwoot (chat {chat_id}, msg {msg_id})")
@@ -328,7 +377,8 @@ class BridgeService:
             self.note(f"Não consegui varrer os vídeos recentes: {exc}")
         if not self._comments_bootstrapped:
             self._comments_bootstrapped = True
-            self.store.set_state("comments_bootstrapped", "1")
+            self.store.set_state(
+                f"comments_bootstrapped:{self.account_id}", "1")
             self.note("Primeira varredura de comentários concluída (antigos ignorados)")
 
     def _fetch_my_username(self):
@@ -375,17 +425,21 @@ class BridgeService:
         comment_id = str(comment.get("id") or "")
         if not comment_id:
             return
-        if self.store.was_delivered("comment", comment_id):
+        if self.store.was_delivered("comment", comment_id, self.account_id):
             return
         text = (comment.get("text") or "").strip()
         if not text:
             return
         if not self._comments_bootstrapped:
             # Primeira varredura: marca como visto sem criar conversa.
-            self.store.mark_delivered("comment", comment_id, None)
+            self.store.mark_delivered(
+                "comment", comment_id, None, account_id=self.account_id,
+                connection_id=self.connection_id)
             return
         if self._is_blocked(text):
-            self.store.mark_delivered("comment", comment_id, None)
+            self.store.mark_delivered(
+                "comment", comment_id, None, account_id=self.account_id,
+                connection_id=self.connection_id)
             self.note(f"Comentário {comment_id} ignorado (palavra bloqueada)")
             return
         if not self.has_inbox():
@@ -395,7 +449,8 @@ class BridgeService:
         username = (comment.get("author") or "").strip()
         nickname = (comment.get("author_nickname") or "").strip()
         display_name = f"@{username}" if username else (nickname or "TikTok")
-        source_id = f"tiktok-user-{username}" if username else "tiktok-user-desconhecido"
+        source_id = (self._source_id("user", username) if username
+                     else self._source_id("user", "desconhecido"))
         try:
             self.chatwoot.ensure_contact(
                 source_id,
@@ -405,20 +460,27 @@ class BridgeService:
                     "tiktok_user_id": username,
                 },
             )
-            display_id = self.store.get_comment_conversation(comment_id)
+            display_id = self.store.get_comment_conversation(
+                comment_id, self.account_id)
             if not display_id:
                 display_id = self.chatwoot.ensure_conversation(
                     source_id,
-                    {
+                    self._attrs({
                         "tiktok_tipo": "comentario",
                         "tiktok_post_id": str(post_id),
                         "tiktok_post_url": post_url or "",
                         "tiktok_comment_id": comment_id,
-                    },
+                    }),
                 )
                 if display_id:
-                    self.store.save_comment_conversation(comment_id, display_id, post_id)
-                    self.store.save_display_map(display_id, source_id)
+                    self.store.save_comment_conversation(
+                        comment_id, display_id, post_id,
+                        account_id=self.account_id,
+                        connection_id=self.connection_id)
+                    self.store.save_display_map(
+                        display_id, source_id,
+                        account_id=self.account_id,
+                        connection_id=self.connection_id)
             if not display_id:
                 self.note(f"Não consegui abrir a conversa do comentário {comment_id}")
                 return
@@ -427,7 +489,10 @@ class BridgeService:
                 source_id, display_id, content, echo_id=f"tiktok-comment-{comment_id}"
             )
             chatwoot_id = created.get("id") if isinstance(created, dict) else None
-            self.store.mark_delivered("comment", comment_id, chatwoot_id)
+            self.store.mark_delivered(
+                "comment", comment_id, chatwoot_id,
+                account_id=self.account_id,
+                connection_id=self.connection_id)
             self.counters["comentario_recebido"] += 1
             self.last_comment_at = self._now()
             self.note(f"Comentário entregue no Chatwoot ({comment_id})")
@@ -527,7 +592,8 @@ class BridgeService:
         if not display_id:
             self.note(f"Aviso não entregue (sem conversa): {text}")
             return
-        source_id = self.store.get_source_by_display(display_id)
+        source_id = self.store.get_source_by_display(
+            display_id, connection_id=self.connection_id)
         if not source_id:
             self.note(f"Aviso não entregue (sem contato p/ conversa {display_id}): {text}")
             return
@@ -552,13 +618,15 @@ class BridgeService:
             return
         self.note("Sessão do TikTok caiu — avisando a equipe no Chatwoot")
         try:
-            self.chatwoot.ensure_contact(STATUS_SOURCE_ID, "TikTok — status")
+            status_source = (STATUS_SOURCE_ID if self.is_default
+                             else self._source_id("status", "status"))
+            self.chatwoot.ensure_contact(status_source, "TikTok — status")
             display_id = self.chatwoot.ensure_conversation(
-                STATUS_SOURCE_ID, {"tiktok_tipo": "status"}
+                status_source, self._attrs({"tiktok_tipo": "status"})
             )
             if display_id:
                 self.chatwoot.create_message(
-                    STATUS_SOURCE_ID,
+                    status_source,
                     display_id,
                     "O robô do TikTok desconectou. Abra a página de status da ponte "
                     "e escaneie o QR de novo com o celular.",

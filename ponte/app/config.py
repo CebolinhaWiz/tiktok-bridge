@@ -27,6 +27,15 @@ class Config:
         # (multi-conta). Opcional neste PR: sem ela, o secret segue só
         # na tabela state, como no fluxo atual.
         self.bridge_master_key = values.get("BRIDGE_MASTER_KEY", "")
+        # Quantas contas TikTok podem ter worker (sessão + SSE + poll)
+        # ao mesmo tempo. Cada conta é um navegador no TikSocket, então
+        # o limite protege a VPS; contas acima dele ficam cadastradas
+        # aguardando vaga. A conta padrão sempre entra primeiro.
+        try:
+            self.bridge_max_accounts = max(
+                1, int(values.get("BRIDGE_MAX_ACCOUNTS", "5")))
+        except ValueError:
+            self.bridge_max_accounts = 5
         self.data_dir = values.get("BRIDGE_DATA_DIR", "/data")
         self.comment_poll_seconds = int(values.get("COMMENT_POLL_SECONDS", "300"))
         self.comment_block_words = values.get("COMMENT_BLOCK_WORDS", "")

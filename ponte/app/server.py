@@ -62,14 +62,27 @@ def _esc(value):
 
 
 class BridgeHTTPServer:
-    def __init__(self, config, service):
+    def __init__(self, config, service, manager=None):
         self.config = config
         self.service = service
+        self.manager = manager
 
     def build_server(self):
         config = self.config
         service = self.service
-        api = Api(config, service)
+        manager = self.manager
+        api = Api(config, service, manager)
+
+        def worker_for(account_id):
+            """Worker da conta pedida (?account_id=), senão o padrão."""
+            if manager and account_id:
+                try:
+                    worker = manager.get_worker(int(account_id))
+                except (TypeError, ValueError):
+                    worker = None
+                if worker:
+                    return worker
+            return service
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -110,9 +123,17 @@ class BridgeHTTPServer:
                 auth = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
                 return bool(given and given == token) or bool(auth and auth == token)
 
-            def _token_suffix(self):
-                token = self.config_status_token
-                return f"?token={token}" if token else ""
+            def _token_suffix(self, account_id=None):
+                parts = []
+                if self.config_status_token:
+                    parts.append(f"token={self.config_status_token}")
+                if account_id:
+                    parts.append(f"account_id={account_id}")
+                return ("?" + "&".join(parts)) if parts else ""
+
+            def _account_id_param(self):
+                query = parse_qs(urlparse(self.path).query)
+                return (query.get("account_id") or [None])[0]
 
             # -- rotas ---------------------------------------------------
 
@@ -174,8 +195,11 @@ class BridgeHTTPServer:
                 if not self._status_token_ok():
                     self._send(401, "<h1>Não autorizado</h1><p>Abra a página com o token.</p>")
                     return
-                view = service.login_display()
-                self._send(200, render_status_page(service, view, self._token_suffix()))
+                account_id = self._account_id_param()
+                worker = worker_for(account_id)
+                view = worker.login_display()
+                self._send(200, render_status_page(
+                    worker, view, self._token_suffix(account_id)))
 
             def _handle_login_state(self):
                 """GET /login: estado do login em JSON, para o Chatwoot
@@ -184,7 +208,7 @@ class BridgeHTTPServer:
                 if not self._status_token_ok():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                view = service.login_display()
+                view = worker_for(self._account_id_param()).login_display()
                 if not isinstance(view, dict):
                     view = {"error": "resposta inesperada do TikSocket"}
                 prompt = view.get("prompt") or {}
@@ -218,7 +242,8 @@ class BridgeHTTPServer:
                 last_exc = None
                 for attempt in range(2):
                     try:
-                        image = service.tiktok.puzzle_screenshot()
+                        image = worker_for(
+                        self._account_id_param()).tiktok.puzzle_screenshot()
                     except Exception as exc:  # noqa: BLE001
                         last_exc = exc
                         if attempt == 0:
@@ -266,6 +291,7 @@ class BridgeHTTPServer:
                     self._send_json(401, {"error": "unauthorized"})
                     return
                 body = self._read_body()
+                worker = worker_for(self._account_id_param())
                 content_type = (self.headers.get("Content-Type") or "").lower()
                 if "application/json" in content_type:
                     # Modo JSON (Chatwoot): responde JSON, sem redirect.
@@ -277,30 +303,32 @@ class BridgeHTTPServer:
                     if not isinstance(payload, dict):
                         self._send_json(400, {"error": "invalid_json"})
                         return
+                    if payload.get("account_id"):
+                        worker = worker_for(payload.get("account_id"))
                     try:
                         if path == "/login/code":
                             code = str(payload.get("code") or "").strip()
                             if not code:
                                 self._send_json(400, {"error": "missing_code"})
                                 return
-                            service.tiktok.submit_code(code)
+                            worker.tiktok.submit_code(code)
                         elif path == "/login/tap":
                             coords = self._parse_tap_json(payload)
                             if coords is None:
                                 self._send_json(400, {"error": "invalid_numbers"})
                                 return
-                            service.tiktok.tap(*coords)
+                            worker.tiktok.tap(*coords)
                         elif path == "/login/press":
                             try:
                                 index = int(payload.get("index"))
                             except (TypeError, ValueError):
                                 self._send_json(400, {"error": "invalid_index"})
                                 return
-                            service.tiktok.press(index)
+                            worker.tiktok.press(index)
                         elif path == "/login/qr":
-                            service.request_new_qr()
+                            worker.request_new_qr()
                         elif path == "/login/email":
-                            service.tap_email_option()
+                            worker.tap_email_option()
                     except Exception as exc:  # noqa: BLE001
                         self._send_json(502, {"error": str(exc)})
                         return
@@ -311,26 +339,27 @@ class BridgeHTTPServer:
                 try:
                     if path == "/login/code":
                         code = (form.get("code") or [""])[0].strip()
-                        service.tiktok.submit_code(code)
+                        worker.tiktok.submit_code(code)
                     elif path == "/login/tap":
                         x = float((form.get("x") or ["0.5"])[0])
                         y = float((form.get("y") or ["0.5"])[0])
                         x2_raw = (form.get("x2") or [""])[0]
                         y2_raw = (form.get("y2") or [""])[0]
                         if x2_raw:
-                            service.tiktok.tap(x, y, float(x2_raw), float(y2_raw or "0.5"))
+                            worker.tiktok.tap(x, y, float(x2_raw), float(y2_raw or "0.5"))
                         else:
-                            service.tiktok.tap(x, y)
+                            worker.tiktok.tap(x, y)
                     elif path == "/login/press":
-                        service.tiktok.press(int((form.get("index") or ["0"])[0]))
+                        worker.tiktok.press(int((form.get("index") or ["0"])[0]))
                     elif path == "/login/qr":
-                        service.request_new_qr()
+                        worker.request_new_qr()
                     elif path == "/login/email":
-                        service.tap_email_option()
+                        worker.tap_email_option()
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
                     return
-                self._redirect("/" + self._token_suffix())
+                self._redirect(
+                    "/" + self._token_suffix(self._account_id_param()))
 
             # -- cadastro da caixa (endpoint do Chatwoot) ----------------
 
@@ -357,13 +386,33 @@ class BridgeHTTPServer:
                 if not identifier or not secret:
                     self._send_json(400, {"error": "missing_fields"})
                     return
-                service.register_inbox(
-                    identifier,
-                    secret,
-                    webhook_url=payload.get("webhook_url"),
-                    inbox_name=payload.get("inbox_name"),
-                )
-                self._send_json(200, {"ok": True})
+                query = parse_qs(urlparse(self.path).query)
+                account_id = (payload.get("account_id")
+                              or payload.get("tiktok_account_id")
+                              or (query.get("account_id") or [None])[0])
+                session_name = (payload.get("session_name")
+                                or (query.get("session_name") or [None])[0])
+                try:
+                    if manager:
+                        result = manager.register_inbox(
+                            identifier, secret,
+                            webhook_url=payload.get("webhook_url"),
+                            inbox_name=payload.get("inbox_name"),
+                            account_id=account_id,
+                            session_name=session_name)
+                    else:
+                        service.register_inbox(
+                            identifier, secret,
+                            webhook_url=payload.get("webhook_url"),
+                            inbox_name=payload.get("inbox_name"))
+                        result = {}
+                except ValueError:
+                    # Segunda caixa sem BRIDGE_MASTER_KEY: recusa em vez
+                    # de gravar secret em texto puro ou sobrescrever a
+                    # caixa da conta padrão.
+                    self._send_json(400, {"error": "master_key_required"})
+                    return
+                self._send_json(200, {"ok": True, **result})
 
             # -- webhook do Chatwoot --------------------------------------
 
@@ -372,13 +421,19 @@ class BridgeHTTPServer:
                 # O secret é o efetivo (env primeiro, senão o cadastro via
                 # /register-inbox). Sem secret nenhum, recusa tudo: sem
                 # caixa não há assinatura válida para conferir.
-                secret = service.effective_webhook_secret()
-                if not secret or not verify_signature(
-                    secret,
-                    self.headers.get("X-Chatwoot-Timestamp"),
-                    self.headers.get("X-Chatwoot-Signature"),
-                    body,
-                ):
+                candidates = (manager.webhook_secrets() if manager else
+                              [(None, service.effective_webhook_secret())])
+                matched_connection = None
+                for connection_id, secret in candidates:
+                    if secret and verify_signature(
+                        secret,
+                        self.headers.get("X-Chatwoot-Timestamp"),
+                        self.headers.get("X-Chatwoot-Signature"),
+                        body,
+                    ):
+                        matched_connection = connection_id
+                        break
+                else:
                     self._send_json(401, {"error": "invalid_signature"})
                     return
                 try:
@@ -386,8 +441,12 @@ class BridgeHTTPServer:
                 except ValueError:
                     self._send_json(400, {"error": "invalid_json"})
                     return
+                target = (manager.handle_outbound if manager
+                          else service.handle_outbound)
+                args = ((payload, matched_connection) if manager
+                        else (payload,))
                 threading.Thread(
-                    target=service.handle_outbound, args=(payload,), daemon=True
+                    target=target, args=args, daemon=True
                 ).start()
                 self._send_json(200, {"ok": True})
 
@@ -502,7 +561,8 @@ def render_status_page(service, view, token_suffix):
     error_html = f'<p style="color:#f87171;">Erro: {_esc(error)}</p>' if error else ""
     inbox_id = service.effective_inbox_identifier()
     if inbox_id:
-        registered = service.store.registered_inbox() or {}
+        registered = (service.store.registered_inbox() or {}
+                      if service.is_default else {})
         inbox_name = registered.get("inbox_name") or ""
         label = f"{_esc(inbox_name)} ({_esc(inbox_id)})" if inbox_name else _esc(inbox_id)
         inbox_html = f"<p>Caixa do Chatwoot: <strong>{label}</strong></p>"
