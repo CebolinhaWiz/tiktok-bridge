@@ -403,7 +403,7 @@ def render_status_page(service, view, token_suffix):
     if qr.get("image"):
         qr_html = (
             '<p>Escaneie com o TikTok no celular: Perfil, ícone de escanear no canto superior.</p>'
-            f'<img src="{_esc(qr["image"])}" alt="QR de login do TikTok" style="width:100%;max-width:320px;">'
+            f'<img src="{_esc(qr["image"])}" alt="QR de login do TikTok" class="qr">'
             '<form method="post" action="/login/qr' + token_suffix + '">'
             '<button type="submit">Gerar outro QR</button></form>'
         )
@@ -463,7 +463,7 @@ def render_status_page(service, view, token_suffix):
             prompt_html += (
                 '<p>Quebra-cabeça: arraste a peça até o buraco. Veja a foto e informe '
                 "as coordenadas (0 a 1) de onde a peça está e para onde ela vai.</p>"
-                f'<img src="/login/screenshot{token_suffix}" alt="Quebra-cabeça" style="width:100%;max-width:480px;">'
+                f'<img src="/login/screenshot{token_suffix}" alt="Quebra-cabeça" class="captcha">'
                 '<form method="post" action="/login/tap' + token_suffix + '">'
                 '<label>De x: <input name="x" value="0.3" size="4"></label> '
                 '<label>y: <input name="y" value="0.5" size="4"></label><br>'
@@ -472,7 +472,7 @@ def render_status_page(service, view, token_suffix):
                 '<button type="submit">Arrastar</button></form>'
             )
 
-    error_html = f'<p style="color:#b91c1c;">Erro: {_esc(error)}</p>' if error else ""
+    error_html = f'<p style="color:#f87171;">Erro: {_esc(error)}</p>' if error else ""
     inbox_id = service.effective_inbox_identifier()
     if inbox_id:
         registered = service.store.registered_inbox() or {}
@@ -492,24 +492,47 @@ def render_status_page(service, view, token_suffix):
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>TikTok — ponte para o Chatwoot</title>
 <style>
-body {{ font-family: system-ui, sans-serif; margin: 1em auto; max-width: 640px; padding: 0 1em; line-height: 1.5; }}
-button, input {{ font-size: 1rem; padding: 0.5em; margin: 0.25em 0; }}
-button {{ cursor: pointer; }}
-h1 {{ font-size: 1.4rem; }} h2 {{ font-size: 1.15rem; }}
-ul {{ padding-left: 1.2em; }}
-.log {{ background: #f3f4f6; padding: 0.5em; font-size: 0.85rem; }}
+:root {{ color-scheme: dark; }}
+* {{ box-sizing: border-box; }}
+body {{ font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; background: #000; color: #f5f5f7; line-height: 1.5; }}
+main {{ max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }}
+h1 {{ font-size: 1.4rem; margin: 0 0 16px; letter-spacing: -0.01em; }}
+h2 {{ font-size: 1.05rem; margin: 0 0 12px; }}
+p {{ margin: 8px 0; color: #d6d6dc; }}
+strong {{ color: #fff; }}
+.card {{ background: #101014; border: 1px solid #23232b; border-radius: 16px; padding: 16px; margin: 0 0 14px; }}
+button, input {{ font-size: 1rem; min-height: 44px; padding: 10px 14px; margin: 4px 4px 4px 0; border-radius: 12px; }}
+button {{ background: #0356c5; color: #fff; border: 0; font-weight: 600; cursor: pointer; }}
+button:active {{ background: #02479f; }}
+input {{ background: #1a1a21; color: #fff; border: 1px solid #2e2e38; max-width: 100%; }}
+input:focus {{ outline: 2px solid #0356c5; outline-offset: 1px; }}
+label {{ color: #d6d6dc; }}
+ul {{ padding-left: 1.2em; margin: 8px 0; color: #d6d6dc; }}
+li {{ margin: 4px 0; overflow-wrap: anywhere; }}
+img.qr {{ width: 100%; max-width: 320px; display: block; background: #fff; padding: 12px; border-radius: 16px; margin: 12px 0; }}
+img.captcha {{ width: 100%; max-width: 480px; display: block; border-radius: 16px; margin: 12px 0; }}
+.log {{ list-style: none; padding: 0; margin: 0; font-size: 0.85rem; }}
+.log li {{ padding: 8px 0; border-top: 1px solid #23232b; margin: 0; }}
+.log li:first-child {{ border-top: 0; }}
+a.refresh {{ display: inline-flex; align-items: center; min-height: 44px; padding: 10px 16px; background: #1a1a21; border: 1px solid #2e2e38; border-radius: 12px; color: #fff; text-decoration: none; font-weight: 600; }}
+@media (max-width: 480px) {{ main {{ padding: 16px 12px 32px; }} button {{ width: 100%; margin-right: 0; }} form[style] button {{ width: auto; }} }}
 </style>
 </head>
 <body>
+<main>
 <h1>TikTok — ponte para o Chatwoot</h1>
+<section class="card">
 <p><strong>{state_text}</strong>{f" ({status})" if status else ""}</p>
 {f"<p>Conta: @{username}</p>" if username else ""}
 {inbox_html}
 {error_html}
 {qr_html}
 {prompt_html}
+</section>
+<section class="card">
 <h2>Números</h2>
 <ul>
 <li>DMs recebidas: {counters["dm_recebida"]}</li>
@@ -520,8 +543,12 @@ ul {{ padding-left: 1.2em; }}
 <li>Último comentário: {_esc(service.last_comment_at or "-")}</li>
 <li>Último envio: {_esc(service.last_send_at or "-")}</li>
 </ul>
+</section>
+<section class="card">
 <h2>Últimos eventos</h2>
 <ul class="log">{lines or "<li>Nada ainda.</li>"}</ul>
-<p><a href="/{token_suffix}">Atualizar</a></p>
+</section>
+<p><a class="refresh" href="/{token_suffix}">Atualizar</a></p>
+</main>
 </body>
 </html>"""
