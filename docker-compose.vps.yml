@@ -1,6 +1,8 @@
 # TikTok -> Chatwoot em VPS própria (Docker Compose comum, sem Swarm)
 #
-# Alternativa ao docker-compose.yml (stack Swarm/Portainer atual).
+# Alternativa ao docker-compose.yml (stack Swarm/Portainer atual) e ao
+# docker-compose.easypanel.yml (VPS com EasyPanel: lá quem expõe HTTPS
+# é o Traefik do painel, sem Caddy próprio).
 # Este arquivo NÃO substitui o deploy existente: é para subir a ponte
 # numa VPS separada, com HTTPS automático pelo Caddy.
 #
