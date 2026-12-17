@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from app.api import Api
 from app.config import Config
-from app.server import BridgeHTTPServer
+from app.server import BridgeHTTPServer, render_status_page
 from app.store import Store
 from app.workers import WorkerManager
 
@@ -227,6 +227,23 @@ class TestWorkers(MultiBase):
         self.assertEqual(second.effective_inbox_identifier(),
                          "inbox-nova-dela")
         self.assertEqual(second.effective_webhook_secret(), "segredo-novo")
+
+    def test_conta_sem_conexao_nao_herda_caixa_padrao(self):
+        # Gleicylene criada, mas ainda sem caixa no Chatwoot: a página
+        # dela não pode exibir o identifier da conta padrão.
+        self.store.save_registered_inbox("inbox-padrao", "segredo-padrao")
+        account = self.store.create_account(
+            {"name": "Gleicylene", "session_name": "gleicylene"})
+        self.manager.sync()
+        second = self.manager.get_worker(account["id"])
+        self.assertEqual(second.effective_inbox_identifier(), "")
+        self.assertEqual(second.effective_webhook_secret(), "")
+        self.assertFalse(second.has_inbox())
+        page = render_status_page(
+            second, {"state": "none"}, "?token=status-tok",
+            base_path="/conta/gleicylene")
+        self.assertIn("nenhuma caixa cadastrada ainda", page)
+        self.assertNotIn("inbox-padrao", page)
 
 
 class TestApiLoginSegundaConta(MultiBase):

@@ -97,7 +97,13 @@ class BridgeService:
     def _connection_raw(self):
         if self.is_default:
             return None
-        return self.store.get_connection_raw(self.connection_id) or {}
+        connection = self.store.get_connection_raw(self.connection_id) or {}
+        # Conta sem conexão própria nasce com o connection_id padrão
+        # herdado; sem esta conferência ela exibiria (e usaria) a caixa
+        # da conta padrão como se fosse dela.
+        if connection.get("tiktok_account_id") != self.account_id:
+            return {}
+        return connection
 
     def effective_inbox_identifier(self):
         """Identifier da caixa desta conta. Padrão: env primeiro, senão o

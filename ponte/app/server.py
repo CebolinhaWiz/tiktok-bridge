@@ -688,7 +688,7 @@ def render_status_page(service, view, token_suffix, base_path=""):
         inbox_html = f"<p>Caixa do Chatwoot: <strong>{label}</strong></p>"
     else:
         inbox_html = (
-            "<p><strong>Nenhuma caixa cadastrada</strong> — crie a caixa "
+            "<p><strong>nenhuma caixa cadastrada ainda</strong> — crie a caixa "
             "TikTok Lite no Chatwoot; o cadastro é automático.</p>"
         )
     counters = service.counters
