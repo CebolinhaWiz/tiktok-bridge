@@ -1,0 +1,104 @@
+# TikTok -> Chatwoot em VPS própria (Docker Compose comum, sem Swarm)
+#
+# Alternativa ao docker-compose.yml (stack Swarm/Portainer atual) e ao
+# docker-compose.easypanel.yml (VPS com EasyPanel: lá quem expõe HTTPS
+# é o Traefik do painel, sem Caddy próprio).
+# Este arquivo NÃO substitui o deploy existente: é para subir a ponte
+# numa VPS separada, com HTTPS automático pelo Caddy.
+#
+# Uso na VPS nova:
+#   1. cp .env.example .env   e preencha os valores (nunca commite o .env)
+#   2. Aponte o DNS de BRIDGE_HOSTNAME para o IP desta VPS
+#   3. docker compose -f docker-compose.vps.yml up -d
+#
+# Só o Caddy expõe portas (80/443). A ponte (8080) e o TikSocket
+# (8787) ficam só na rede interna tiktok-net.
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      BRIDGE_HOSTNAME: ${BRIDGE_HOSTNAME:-tiktok-ponte.bigcreditos.com.br}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - tiktok-net
+    depends_on:
+      ponte:
+        condition: service_healthy
+
+  tiksocket:
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-tiksocket:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKSOCKET_KEY: ${TIKSOCKET_KEY}
+      TIKSOCKET_TZ: ${TIKSOCKET_TZ:-America/Sao_Paulo}
+    volumes:
+      - tiktok-bridge-tiktok-data:/data
+    networks:
+      - tiktok-net
+    # Sem "ports": a 8787 não é publicada, só a ponte alcança.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+
+  ponte:
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      TIKSOCKET_URL: http://tiksocket:8787
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKTOK_ACCOUNT: ${TIKTOK_ACCOUNT:-default}
+      CHATWOOT_URL: ${CHATWOOT_URL:-https://atender.bigcreditos.com.br}
+      CHATWOOT_INBOX_IDENTIFIER: ${CHATWOOT_INBOX_IDENTIFIER:-}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET:-}
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: 8080
+      BRIDGE_STATUS_TOKEN: ${BRIDGE_STATUS_TOKEN}
+      BRIDGE_DATA_DIR: /data
+      COMMENT_POLL_SECONDS: ${COMMENT_POLL_SECONDS:-300}
+      COMMENT_BLOCK_WORDS: ${COMMENT_BLOCK_WORDS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - tiktok-bridge-ponte-data:/data
+    networks:
+      - tiktok-net
+    # Sem "ports": quem expõe é o Caddy, via rede interna.
+    depends_on:
+      tiksocket:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+
+volumes:
+  tiktok-bridge-tiktok-data:
+  tiktok-bridge-ponte-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  tiktok-net:

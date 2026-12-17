@@ -1,0 +1,5 @@
+# HTTPS automático (Let's Encrypt) para a ponte na VPS nova.
+# O hostname vem da variável BRIDGE_HOSTNAME do .env.
+{$BRIDGE_HOSTNAME} {
+	reverse_proxy ponte:8080
+}

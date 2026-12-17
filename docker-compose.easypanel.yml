@@ -1,0 +1,86 @@
+# TikTok -> Chatwoot no EasyPanel (serviço Compose)
+#
+# Para VPS com EasyPanel: quem expõe HTTPS é o Traefik do próprio
+# EasyPanel, então aqui NÃO há Caddy nem "ports" publicadas — isso
+# brigaria com o proxy do painel. O domínio é configurado na tela do
+# EasyPanel apontando para o serviço "ponte", porta 8080.
+#
+# Como subir:
+#   1. No EasyPanel: projeto -> New Service -> Compose
+#   2. Fonte Git: este repositório, arquivo docker-compose.easypanel.yml
+#      (ou cole este YAML na fonte inline)
+#   3. Environment: preencha as variáveis do .env.example
+#      (TIKSOCKET_TOKEN, TIKSOCKET_KEY, BRIDGE_STATUS_TOKEN, CHATWOOT_URL...)
+#   4. Deploy
+#   5. Domains: adicione seu domínio -> serviço "ponte", porta 8080,
+#      HTTPS ligado (certificado do EasyPanel)
+#
+# O TikSocket (8787) fica só na rede interna do compose, sem domínio
+# e sem porta publicada: só a ponte alcança ele.
+#
+# Para VPS sem EasyPanel, use docker-compose.vps.yml (Caddy próprio).
+# Para a stack Swarm/Portainer atual, docker-compose.yml.
+
+services:
+  tiksocket:
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-tiksocket:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKSOCKET_KEY: ${TIKSOCKET_KEY}
+      TIKSOCKET_TZ: ${TIKSOCKET_TZ:-America/Sao_Paulo}
+    volumes:
+      - tiktok-bridge-tiktok-data:/data
+    # Sem "ports" e sem domínio: 8787 só na rede interna.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+
+  ponte:
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      TIKSOCKET_URL: http://tiksocket:8787
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKTOK_ACCOUNT: ${TIKTOK_ACCOUNT:-default}
+      CHATWOOT_URL: ${CHATWOOT_URL:-https://atender.bigcreditos.com.br}
+      CHATWOOT_INBOX_IDENTIFIER: ${CHATWOOT_INBOX_IDENTIFIER:-}
+      CHATWOOT_WEBHOOK_SECRET: ${CHATWOOT_WEBHOOK_SECRET:-}
+      BRIDGE_HOST: 0.0.0.0
+      BRIDGE_PORT: 8080
+      BRIDGE_STATUS_TOKEN: ${BRIDGE_STATUS_TOKEN}
+      BRIDGE_DATA_DIR: /data
+      COMMENT_POLL_SECONDS: ${COMMENT_POLL_SECONDS:-300}
+      COMMENT_BLOCK_WORDS: ${COMMENT_BLOCK_WORDS:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - tiktok-bridge-ponte-data:/data
+    # Porta só interna: o domínio do EasyPanel (Traefik) roteia para cá.
+    expose:
+      - "8080"
+    depends_on:
+      tiksocket:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+
+volumes:
+  tiktok-bridge-tiktok-data:
+  tiktok-bridge-ponte-data:

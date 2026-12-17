@@ -54,6 +54,24 @@ TikTok (site, conta dela)
 - Se a sessão cair ou aparecer captcha, alguém precisa relogar pelo QR
   (a ponte avisa numa conversa "TikTok — status" dentro do Chatwoot).
 
+## Deploy
+
+Três jeitos de subir, um arquivo para cada cenário — a ponte é a mesma,
+muda só quem expõe o HTTPS:
+
+| Cenário | Arquivo | HTTPS |
+|---|---|---|
+| **EasyPanel** (serviço Compose) | `docker-compose.easypanel.yml` | Traefik do EasyPanel: domínio na tela do painel apontando para o serviço `ponte`, porta 8080 |
+| VPS Docker genérica | `docker-compose.vps.yml` + `Caddyfile` | Caddy próprio, portas 80/443 |
+| Swarm/Portainer atual | `docker-compose.yml` | Labels Traefik da stack |
+
+No EasyPanel: projeto → New Service → Compose, fonte Git neste repo com
+o arquivo `docker-compose.easypanel.yml` (ou cole o YAML inline),
+preencha as variáveis do `.env.example` em Environment, Deploy, e em
+Domains adicione o domínio para o serviço `ponte` na porta 8080 com
+HTTPS. Sem Caddy e sem portas publicadas: o TikSocket fica só na rede
+interna.
+
 ## Deploy (stack separada no Portainer)
 
 Stack **separada** só do TikTok, no padrão da stack do Chatwoot
@@ -74,6 +92,8 @@ completo, com os nomes exatos dos botões do Portainer, está no
 | Arquivo | O que é |
 |---|---|
 | `docker-compose.yml` | Os dois serviços (TikSocket + ponte), stack Swarm separada |
+| `docker-compose.easypanel.yml` | Mesmos serviços para EasyPanel (Compose, domínio pelo painel) |
+| `docker-compose.vps.yml` + `Caddyfile` | Mesmos serviços para VPS Docker genérica, HTTPS pelo Caddy |
 | `tiksocket/Dockerfile` | Imagem do TikSocket 0.2.0 (commit fixado) |
 | `ponte/Dockerfile` | Imagem da ponte (Python 3.12, só stdlib) |
 | `ponte/app/` | Código da ponte |
