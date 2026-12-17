@@ -13,6 +13,7 @@ Rotas:
 - POST /login/qr          -> pede um QR novo
 - POST /webhook/chatwoot  -> recebe message_created do Chatwoot
 - POST /register-inbox    -> cadastro automático da caixa TikTok Lite
+- /api/v1/*               -> REST API (app/api.py, Bearer API key)
   (o Chatwoot entrega identifier e secret ao criar a caixa)
 
 O webhook é autenticado pela assinatura HMAC do Chatwoot:
@@ -32,6 +33,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+
+from .api import Api
 
 _SIGNATURE_TOLERANCE_SECONDS = 300
 
@@ -66,6 +69,7 @@ class BridgeHTTPServer:
     def build_server(self):
         config = self.config
         service = self.service
+        api = Api(config, service)
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -112,8 +116,19 @@ class BridgeHTTPServer:
 
             # -- rotas ---------------------------------------------------
 
+            def _handle_api(self, method):
+                parsed = urlparse(self.path)
+                body = self._read_body() if method in ("POST", "PUT", "PATCH") else b""
+                status, payload = api.handle(
+                    method, parsed.path, parse_qs(parsed.query),
+                    self.headers, body)
+                self._send_json(status, payload)
+
             def do_GET(self):
                 parsed = urlparse(self.path)
+                if parsed.path.startswith("/api/v1"):
+                    self._handle_api("GET")
+                    return
                 if parsed.path == "/health":
                     self._send_json(200, {"status": "ok"})
                     return
@@ -128,8 +143,20 @@ class BridgeHTTPServer:
                     return
                 self._send_json(404, {"error": "not_found"})
 
+            def do_PUT(self):
+                self._handle_api("PUT")
+
+            def do_PATCH(self):
+                self._handle_api("PATCH")
+
+            def do_DELETE(self):
+                self._handle_api("DELETE")
+
             def do_POST(self):
                 parsed = urlparse(self.path)
+                if parsed.path.startswith("/api/v1"):
+                    self._handle_api("POST")
+                    return
                 if parsed.path == "/webhook/chatwoot":
                     self._handle_webhook()
                     return

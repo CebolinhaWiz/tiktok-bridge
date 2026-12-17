@@ -1059,5 +1059,106 @@ class TestMigracaoMultiConta(unittest.TestCase):
             decrypt_secret(self.MASTER, adulterado)
 
 
+class TestApiV1(unittest.TestCase):
+    STATUS = "status-token-teste"
+
+    def _start(self):
+        port = _free_port()
+        service, store, tiktok, _ = _service(
+            BRIDGE_STATUS_TOKEN=self.STATUS,
+            BRIDGE_MASTER_KEY="ab" * 32,
+            BRIDGE_HOST="127.0.0.1", BRIDGE_PORT=str(port))
+        # Store do _service nao recebe master_key: recria com a chave.
+        store.close()
+        service.store = Store(service.config.sqlite_path,
+                              master_key=service.config.bridge_master_key)
+        http_server = BridgeHTTPServer(service.config, service).build_server()
+        threading.Thread(target=http_server.serve_forever, daemon=True).start()
+        self.addCleanup(http_server.shutdown)
+        self.addCleanup(http_server.server_close)
+        return service, tiktok, port
+
+    def _req(self, port, method, path, payload=None, key=None, extra=None):
+        headers = {"Content-Type": "application/json"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        headers.update(extra or {})
+        body = json.dumps(payload).encode() if payload is not None else None
+        status, _, data = _http(method, port, path, body=body, headers=headers)
+        return status, json.loads(data) if data else {}
+
+    def _key(self, port, scopes):
+        status, body = self._req(port, "POST", "/api/v1/api-keys",
+                                 {"name": "teste", "scopes": scopes},
+                                 key=self.STATUS)
+        self.assertEqual(status, 201, body)
+        return body["api_key"]
+
+    def test_health_publico_e_sem_chave_401(self):
+        _, _, port = self._start()
+        status, body = self._req(port, "GET", "/api/v1/health")
+        self.assertEqual((status, body["status"]), (200, "ok"))
+        status, _ = self._req(port, "GET", "/api/v1/accounts")
+        self.assertEqual(status, 401)
+
+    def test_escopo_e_crud_contas_conexoes(self):
+        _, _, port = self._start()
+        reader = self._key(port, ["accounts:read"])
+        status, _ = self._req(port, "POST", "/api/v1/accounts",
+                              {"session_name": "loja2"}, key=reader)
+        self.assertEqual(status, 403)
+        admin = self._key(port, ["admin"])
+        status, account = self._req(
+            port, "POST", "/api/v1/accounts",
+            {"name": "Loja 2", "session_name": "loja2"}, key=admin)
+        self.assertEqual(status, 201, account)
+        status, conn = self._req(
+            port, "POST", "/api/v1/connections",
+            {"tiktok_account_id": account["id"],
+             "base_url": "https://chat.exemplo",
+             "inbox_identifier": "IDENT", "secret": "segredo"},
+            key=admin)
+        self.assertEqual(status, 201, conn)
+        self.assertTrue(conn["has_secret"])
+        self.assertNotIn("secret", conn)
+        self.assertNotIn("inbox_identifier", conn)
+        status, body = self._req(port, "GET", "/api/v1/accounts", key=reader)
+        self.assertEqual(len(body["data"]), 2)
+        status, _ = self._req(port, "DELETE",
+                              f"/api/v1/connections/{conn['id']}", key=admin)
+        self.assertEqual(status, 200)
+
+    def test_envio_idempotente_e_eventos(self):
+        service, tiktok, port = self._start()
+        tiktok.send_message.return_value = {"id": "m1"}
+        key = self._key(port, ["messages:send", "events:read"])
+        account_id = service.store.default_account_id
+        extra = {"Idempotency-Key": "abc-123"}
+        payload = {"chat_id": "chat1", "text": "oi"}
+        status, first = self._req(
+            port, "POST", f"/api/v1/accounts/{account_id}/messages",
+            payload, key=key, extra=extra)
+        self.assertEqual(status, 200, first)
+        status, second = self._req(
+            port, "POST", f"/api/v1/accounts/{account_id}/messages",
+            payload, key=key, extra=extra)
+        self.assertEqual(second, first)
+        tiktok.send_message.assert_called_once()
+        status, body = self._req(port, "GET",
+                                 "/api/v1/events?type=message.sent", key=key)
+        self.assertEqual(len(body["data"]), 1)
+
+    def test_chave_revogada_nao_autentica(self):
+        _, _, port = self._start()
+        status, created = self._req(
+            port, "POST", "/api/v1/api-keys",
+            {"name": "x", "scopes": ["accounts:read"]}, key=self.STATUS)
+        self._req(port, "DELETE", f"/api/v1/api-keys/{created['id']}",
+                  key=self.STATUS)
+        status, _ = self._req(port, "GET", "/api/v1/accounts",
+                              key=created["api_key"])
+        self.assertEqual(status, 401)
+
+
 if __name__ == "__main__":
     unittest.main()
