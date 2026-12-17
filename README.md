@@ -113,7 +113,8 @@ completo, com os nomes exatos dos botões do Portainer, está no
 | `chatwoot.py` | API pública do Chatwoot (contato, conversa, mensagem, anexo) |
 | `store.py` | SQLite: entregues, mapas de conversa, estado |
 | `service.py` | Os fluxos (DM, comentário, saída, alerta de desconexão) |
-| `server.py` | HTTP: webhook do Chatwoot (HMAC), página de status, login |
+| `server.py` | HTTP: webhook do Chatwoot (HMAC), página de status, login, painel |
+| `panel.py` | Painel visual `/painel` (login por cookie, contas, eventos, chaves) |
 | `__main__.py` | Sobe os três fios (SSE, poll de comentários, HTTP) |
 
 Só biblioteca padrão do Python — nenhuma dependência para instalar.
