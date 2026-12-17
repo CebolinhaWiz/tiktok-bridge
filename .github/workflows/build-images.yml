@@ -45,7 +45,7 @@ jobs:
         id: meta-tiksocket
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/gleicyleneteixeira/tiktok-bridge-tiksocket
+          images: ghcr.io/cebolinhawiz/tiktok-bridge-tiksocket
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
@@ -62,7 +62,7 @@ jobs:
         id: meta-ponte
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/gleicyleneteixeira/tiktok-bridge-ponte
+          images: ghcr.io/cebolinhawiz/tiktok-bridge-ponte
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=ref,event=branch
