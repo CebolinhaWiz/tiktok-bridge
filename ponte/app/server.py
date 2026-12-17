@@ -50,6 +50,24 @@ from . import panel
 
 _SIGNATURE_TOLERANCE_SECONDS = 300
 
+# Ações de login: só POST. Um GET aqui (refresh depois de um clique,
+# link colado, pré-visualização) não pode cair no 404 genérico nem
+# parecer a página de fallback do proxy — responde 405 claro.
+_LOGIN_ACTION_PATHS = (
+    "/login/code", "/login/tap", "/login/press", "/login/qr",
+    "/login/email",
+)
+
+# Quanto o POST de formulário espera a ação antes de redirecionar.
+# A ação pode encadear pedidos ao TikSocket com timeout de 30 s cada
+# (ex.: tap_email_option faz login_state + press/tap); segurar a
+# resposta do formulário até o fim estoura o timeout do proxy do
+# EasyPanel sob CPU saturada e o navegador fica na URL da ação vendo
+# "Service is not reachable". Esperar só um pouco mantém o erro
+# rápido como 502 na hora; o que demorar continua em segundo plano e
+# o formulário já redireciona para a página de status.
+_FORM_LOGIN_WAIT_SECONDS = 2.5
+
 
 def verify_signature(secret, timestamp_header, signature_header, body):
     """Confere a assinatura HMAC que o Chatwoot manda no webhook."""
@@ -152,8 +170,9 @@ class BridgeHTTPServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _send_json(self, status, payload):
-                self._send(status, json.dumps(payload), "application/json")
+            def _send_json(self, status, payload, headers=None):
+                self._send(status, json.dumps(payload), "application/json",
+                           headers=headers)
 
             def _redirect(self, location, headers=None):
                 self.send_response(303)
@@ -243,6 +262,14 @@ class BridgeHTTPServer:
                     self._handle_panel_get(parsed.path)
                     return
                 session_name, path = split_account_prefix(parsed.path)
+                if path in _LOGIN_ACTION_PATHS:
+                    self._send_json(405, {
+                        "error": "method_not_allowed",
+                        "message": "Ação de login só aceita POST; "
+                                   "volte para a página de status e "
+                                   "use o botão de lá."},
+                        headers={"Allow": "POST"})
+                    return
                 if path == "/health" and not session_name:
                     self._send_json(200, {"status": "ok"})
                     return
@@ -281,7 +308,7 @@ class BridgeHTTPServer:
                 if path == "/register-inbox":
                     self._handle_register_inbox(session_name)
                     return
-                if path in ("/login/code", "/login/tap", "/login/press", "/login/qr", "/login/email"):
+                if path in _LOGIN_ACTION_PATHS:
                     self._handle_login_action(path, session_name)
                     return
                 self._send_json(404, {"error": "not_found"})
@@ -620,35 +647,105 @@ class BridgeHTTPServer:
                         return
                     self._send_json(200, {"ok": True})
                     return
-                # Modo formulário (página de status): comportamento antigo.
+                # Modo formulário (página de status/painel). A ação roda
+                # em segundo plano com espera curta: erro rápido ainda
+                # vira 502 aqui, mas ação lenta não segura a resposta
+                # até o proxy desistir — redireciona logo (preservando
+                # prefixo /conta/<sessão>, token e cookie) e a ação
+                # continua; erro tardio vai para a nota/log do worker.
                 form = parse_qs(body.decode("utf-8", "replace"))
                 try:
-                    if path == "/login/code":
-                        code = (form.get("code") or [""])[0].strip()
-                        worker.tiktok.submit_code(code)
-                    elif path == "/login/tap":
-                        x = float((form.get("x") or ["0.5"])[0])
-                        y = float((form.get("y") or ["0.5"])[0])
-                        x2_raw = (form.get("x2") or [""])[0]
-                        y2_raw = (form.get("y2") or [""])[0]
-                        if x2_raw:
-                            worker.tiktok.tap(x, y, float(x2_raw), float(y2_raw or "0.5"))
-                        else:
-                            worker.tiktok.tap(x, y)
-                    elif path == "/login/press":
-                        worker.tiktok.press(int((form.get("index") or ["0"])[0]))
-                    elif path == "/login/qr":
-                        worker.request_new_qr()
-                    elif path == "/login/email":
-                        worker.tap_email_option()
+                    action = self._form_login_action(path, worker, form)
                 except Exception as exc:  # noqa: BLE001
                     self._send(502, f"<h1>Erro</h1><p>{_esc(exc)}</p>")
+                    return
+                error = self._run_form_login_action(path, worker, action)
+                if error is not None:
+                    self._send(502, f"<h1>Erro</h1><p>{_esc(error)}</p>")
                     return
                 account_id = (None if session_name
                               else self._account_id_param())
                 self._redirect(
                     self._base_path(session_name) + "/"
                     + self._token_suffix(account_id))
+
+            @staticmethod
+            def _form_login_action(path, worker, form):
+                """Monta a ação do formulário já validando os números,
+                para erro de digitação responder na hora, sem thread."""
+                if path == "/login/code":
+                    code = (form.get("code") or [""])[0].strip()
+                    return lambda: worker.tiktok.submit_code(code)
+                if path == "/login/tap":
+                    x = float((form.get("x") or ["0.5"])[0])
+                    y = float((form.get("y") or ["0.5"])[0])
+                    x2_raw = (form.get("x2") or [""])[0]
+                    y2_raw = (form.get("y2") or [""])[0]
+                    if x2_raw:
+                        x2 = float(x2_raw)
+                        y2 = float(y2_raw or "0.5")
+                        return lambda: worker.tiktok.tap(x, y, x2, y2)
+                    return lambda: worker.tiktok.tap(x, y)
+                if path == "/login/press":
+                    index = int((form.get("index") or ["0"])[0])
+                    return lambda: worker.tiktok.press(index)
+                if path == "/login/qr":
+                    return worker.request_new_qr
+                if path == "/login/email":
+                    return worker.tap_email_option
+                raise ValueError(f"ação de login desconhecida: {path}")
+
+            @staticmethod
+            def _note_worker(worker, message):
+                note = getattr(worker, "note", None)
+                if note is None:
+                    return
+                try:
+                    note(message)
+                except Exception:  # noqa: BLE001 - nota não pode quebrar a ação
+                    pass
+
+            def _run_form_login_action(self, path, worker, action):
+                """Roda a ação em thread esperando só
+                _FORM_LOGIN_WAIT_SECONDS. Devolve a exceção se ela
+                falhar dentro da espera; None se der certo ou se ainda
+                estiver rodando (nesse caso ela continua em segundo
+                plano e um erro tardio é registrado na nota do worker).
+                """
+                done = threading.Event()
+                lock = threading.Lock()
+                state = {}
+
+                def run():
+                    try:
+                        action()
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            state["error"] = exc
+                            late = state.get("timed_out", False)
+                        if late:
+                            self._note_worker(
+                                worker,
+                                f"Erro tardio na ação de login {path} "
+                                f"(o formulário já tinha voltado para a "
+                                f"página de status): {exc}")
+                    finally:
+                        done.set()
+
+                threading.Thread(target=run, daemon=True).start()
+                if done.wait(_FORM_LOGIN_WAIT_SECONDS):
+                    return state.get("error")
+                with lock:
+                    if "error" in state:
+                        return state["error"]
+                    state["timed_out"] = True
+                self._note_worker(
+                    worker,
+                    f"Ação de login {path} demorou mais de "
+                    f"{_FORM_LOGIN_WAIT_SECONDS:g} s e continua em "
+                    f"segundo plano; atualize a página em alguns "
+                    f"segundos para ver o resultado.")
+                return None
 
             # -- cadastro da caixa (endpoint do Chatwoot) ----------------
 

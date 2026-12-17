@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.chatwoot import ChatwootClient, encode_multipart  # noqa: E402
 from app.config import Config  # noqa: E402
+from app import server as server_module  # noqa: E402
 from app.server import BridgeHTTPServer, verify_signature  # noqa: E402
 from app.service import BridgeService  # noqa: E402
 from app.store import Store, decrypt_secret, encrypt_secret  # noqa: E402
@@ -907,6 +908,98 @@ class TestLoginJson(unittest.TestCase):
         self.assertEqual(status, 303)
         self.assertEqual(headers.get("Location"), f"/?token={self.TOKEN}")
         tiktok.submit_code.assert_called_once_with("123456")
+
+    def test_get_acao_login_da_405_com_allow_post(self):
+        # GET numa ação de login (refresh depois do clique, link
+        # colado) é 405 claro com Allow: POST — com e sem o prefixo
+        # /conta/<sessão>, nunca 404 nem a página de status.
+        _, tiktok, port = self._start_server()
+        for path in ("/login/email", "/login/code", "/login/tap",
+                     "/login/press", "/login/qr",
+                     "/conta/default/login/email",
+                     "/conta/gleicylene/login/qr"):
+            status, headers, data = _http(
+                "GET", port, f"{path}?token={self.TOKEN}", headers={})
+            self.assertEqual(status, 405, path)
+            self.assertEqual(headers.get("Allow"), "POST", path)
+            self.assertEqual(json.loads(data)["error"],
+                             "method_not_allowed", path)
+        tiktok.tap.assert_not_called()
+        tiktok.press.assert_not_called()
+        tiktok.submit_code.assert_not_called()
+        tiktok.request_qr.assert_not_called()
+
+    def test_post_form_lento_redireciona_rapido_e_acao_roda(self):
+        # Ação lenta no TikSocket não pode segurar o formulário até o
+        # proxy desistir ("Service is not reachable" na URL da ação):
+        # o 303 volta logo e a ação termina em segundo plano.
+        _, tiktok, port = self._start_server()
+        finished = threading.Event()
+
+        def slow_qr():
+            time.sleep(0.8)
+            finished.set()
+
+        tiktok.request_qr.side_effect = slow_qr
+        with mock.patch.object(server_module,
+                               "_FORM_LOGIN_WAIT_SECONDS", 0.2):
+            started = time.monotonic()
+            status, headers, _ = _http(
+                "POST",
+                port,
+                f"/login/qr?token={self.TOKEN}",
+                body=b"",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            elapsed = time.monotonic() - started
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), f"/?token={self.TOKEN}")
+        self.assertLess(elapsed, 0.7)
+        self.assertFalse(finished.is_set())
+        self.assertTrue(finished.wait(2))
+        tiktok.request_qr.assert_called_once_with()
+
+    def test_post_form_erro_rapido_continua_502(self):
+        _, tiktok, port = self._start_server()
+        tiktok.request_qr.side_effect = Exception("TikSocket fora do ar")
+        status, _, data = _http(
+            "POST",
+            port,
+            f"/login/qr?token={self.TOKEN}",
+            body=b"",
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(status, 502)
+        self.assertIn(b"TikSocket fora do ar", data)
+
+    def test_post_form_erro_tardio_vai_para_nota_do_worker(self):
+        service, tiktok, port = self._start_server()
+
+        def slow_failure():
+            time.sleep(0.4)
+            raise Exception("TikSocket demorou e falhou")
+
+        tiktok.request_qr.side_effect = slow_failure
+        with mock.patch.object(server_module,
+                               "_FORM_LOGIN_WAIT_SECONDS", 0.1):
+            status, headers, _ = _http(
+                "POST",
+                port,
+                f"/login/qr?token={self.TOKEN}",
+                body=b"",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+        self.assertEqual(status, 303)
+        self.assertEqual(headers.get("Location"), f"/?token={self.TOKEN}")
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if any("Erro tardio" in line
+                   and "TikSocket demorou e falhou" in line
+                   for line in service.recent_lines):
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("erro tardio não foi registrado na nota do worker")
 
     def test_screenshot_falha_transitoria_tenta_de_novo_e_funciona(self):
         _, tiktok, port = self._start_server()
