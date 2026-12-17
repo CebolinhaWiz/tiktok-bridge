@@ -22,7 +22,7 @@ version: "3.7"
 
 services:
   tiksocket:
-    image: ghcr.io/gleicyleneteixeira/tiktok-bridge-tiksocket:${IMAGE_TAG:-latest}
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-tiksocket:${IMAGE_TAG:-latest}
     environment:
       TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
       TIKSOCKET_KEY: ${TIKSOCKET_KEY}
@@ -48,7 +48,7 @@ services:
         condition: on-failure
 
   ponte:
-    image: ghcr.io/gleicyleneteixeira/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
     environment:
       TIKSOCKET_URL: http://tiksocket:8787
       TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
