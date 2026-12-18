@@ -526,9 +526,10 @@ class BridgeHTTPServer:
                 # e-mail): em estado "verify" o código é o caminho real,
                 # então o flag é derivado aqui para o Chatwoot (e a
                 # página) mostrarem o campo sempre.
-                if (view.get("state") or "") in ("verify", "verificacao"):
-                    prompt = dict(prompt)
-                    prompt["needs_code"] = True
+                prompt = dict(prompt)
+                prompt["needs_code"] = bool(
+                    prompt.get("needs_code")
+                    or (view.get("state") or "") in ("verify", "verificacao"))
                 payload = {
                     "state": view.get("state") or "",
                     "status": view.get("status") or "",
@@ -624,20 +625,20 @@ class BridgeHTTPServer:
                             if not code:
                                 self._send_json(400, {"error": "missing_code"})
                                 return
-                            worker.tiktok.submit_code(code)
+                            worker.submit_code(code)
                         elif path == "/login/tap":
                             coords = self._parse_tap_json(payload)
                             if coords is None:
                                 self._send_json(400, {"error": "invalid_numbers"})
                                 return
-                            worker.tiktok.tap(*coords)
+                            worker.tap_login(*coords)
                         elif path == "/login/press":
                             try:
                                 index = int(payload.get("index"))
                             except (TypeError, ValueError):
                                 self._send_json(400, {"error": "invalid_index"})
                                 return
-                            worker.tiktok.press(index)
+                            worker.press_login_button(index)
                         elif path == "/login/qr":
                             worker.request_new_qr()
                         elif path == "/login/email":
@@ -675,7 +676,7 @@ class BridgeHTTPServer:
                 para erro de digitação responder na hora, sem thread."""
                 if path == "/login/code":
                     code = (form.get("code") or [""])[0].strip()
-                    return lambda: worker.tiktok.submit_code(code)
+                    return lambda: worker.submit_code(code)
                 if path == "/login/tap":
                     x = float((form.get("x") or ["0.5"])[0])
                     y = float((form.get("y") or ["0.5"])[0])
@@ -684,11 +685,11 @@ class BridgeHTTPServer:
                     if x2_raw:
                         x2 = float(x2_raw)
                         y2 = float(y2_raw or "0.5")
-                        return lambda: worker.tiktok.tap(x, y, x2, y2)
-                    return lambda: worker.tiktok.tap(x, y)
+                        return lambda: worker.tap_login(x, y, x2, y2)
+                    return lambda: worker.tap_login(x, y)
                 if path == "/login/press":
                     index = int((form.get("index") or ["0"])[0])
-                    return lambda: worker.tiktok.press(index)
+                    return lambda: worker.press_login_button(index)
                 if path == "/login/qr":
                     return worker.request_new_qr
                 if path == "/login/email":
@@ -911,7 +912,7 @@ def render_status_page(service, view, token_suffix, base_path=""):
         state_text = f"Estado: {state or service.connection}"
 
     qr_html = ""
-    if qr.get("image"):
+    if state == "qr" and qr.get("image"):
         qr_html = (
             '<p>Escaneie com o TikTok no celular: Perfil, ícone de escanear no canto superior.</p>'
             f'<img src="{_esc(qr["image"])}" alt="QR de login do TikTok" class="qr">'
@@ -928,7 +929,7 @@ def render_status_page(service, view, token_suffix, base_path=""):
         )
 
     prompt_html = ""
-    if prompt:
+    if prompt and state in ("verify", "verificacao"):
         title = _esc(prompt.get("title") or "Verificação do TikTok")
         lines = "".join(f"<li>{_esc(line)}</li>" for line in prompt.get("lines") or [])
         # Os botões do TikTok viram botões de verdade na página: cada um

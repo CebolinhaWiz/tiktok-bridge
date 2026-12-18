@@ -158,5 +158,15 @@ class TestPainelAutoRefresh(unittest.TestCase):
         self.assertIn("4000", body)
         self.assertIn("document.activeElement", body)
 
+    def test_verify_mostra_codigo_sem_pedir_qr(self):
+        body = self._render("verify")
+        self.assertIn("/login/code", body)
+        self.assertNotIn("Pedir QR", body)
+
+    def test_qr_mostra_pedir_qr_sem_campo_codigo(self):
+        body = self._render("qr")
+        self.assertIn("Pedir QR", body)
+        self.assertNotIn("/login/code", body)
+
     def test_conta_conectada_nao_atualiza_sozinha(self):
         self.assertNotIn("setInterval", self._render("open"))
