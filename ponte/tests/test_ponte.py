@@ -28,7 +28,7 @@ from app import server as server_module  # noqa: E402
 from app.server import BridgeHTTPServer, verify_signature  # noqa: E402
 from app.service import BridgeService  # noqa: E402
 from app.store import Store, decrypt_secret, encrypt_secret  # noqa: E402
-from app.tiksocket_client import parse_sse_lines  # noqa: E402
+from app.tiksocket_client import TikSocketError, parse_sse_lines  # noqa: E402
 
 
 def _test_config(**overrides):
@@ -1082,6 +1082,21 @@ class TestLoginJson(unittest.TestCase):
         )
         self.assertIn("Server got itself in trouble", body["error"])
         self.assertEqual(tiktok.puzzle_screenshot.call_count, 2)
+
+    def test_screenshot_login_encerrado_da_404_sem_retry(self):
+        _, tiktok, port = self._start_server()
+        tiktok.puzzle_screenshot.side_effect = TikSocketError(
+            409, "not_connected", "no login in progress")
+        status, _, data = _http(
+            "GET",
+            port,
+            "/login/screenshot",
+            headers={"Authorization": f"Bearer {self.TOKEN}"},
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(data)["error"],
+                         "screenshot_unavailable")
+        self.assertEqual(tiktok.puzzle_screenshot.call_count, 1)
 
     def test_screenshot_sem_token_rejeitado(self):
         _, _, port = self._start_server()
