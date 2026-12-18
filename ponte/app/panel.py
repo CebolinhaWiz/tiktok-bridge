@@ -251,20 +251,33 @@ def render_account(account, view, events, account_url, error="",
         merged["login_state"] = state
     qr = (view or {}).get("qr") or {}
     prompt = (view or {}).get("prompt") or {}
-    qr_html = ""
-    if qr.get("image"):
-        qr_html = (f'<img src="{_esc(qr["image"])}" alt="QR de login do '
-                   'TikTok" class="qr">')
-    login_html = f"""
-{qr_html}
-<form method="post" action="{base_path}/login/qr">
-<button type="submit">Pedir QR</button></form>
+    # Um estado, um caminho: em verify, mostrar QR/"Pedir QR" convida a
+    # cancelar a verificação em andamento; em qr, campo de código só
+    # confunde. Conectado não mostra formulário de login.
+    if state in ("verify", "verificacao"):
+        login_html = f"""
 <form method="post" action="{base_path}/login/email">
 <button type="submit" class="secundario">Enviar código por email</button></form>
 <form method="post" action="{base_path}/login/code">
 <label>Código recebido <input name="code" inputmode="numeric"
  autocomplete="one-time-code"></label>
 <button type="submit">Enviar código</button></form>
+<p><a href="{base_path}/">Página de status desta conta</a> (QR,
+verificação e contadores)</p>"""
+    elif state in ("open", "aberto", "connected", "confirmado",
+                   "confirmed"):
+        login_html = f"""
+<p><a href="{base_path}/">Página de status desta conta</a> (QR,
+verificação e contadores)</p>"""
+    else:
+        qr_html = ""
+        if qr.get("image"):
+            qr_html = (f'<img src="{_esc(qr["image"])}" alt="QR de login '
+                       'do TikTok" class="qr">')
+        login_html = f"""
+{qr_html}
+<form method="post" action="{base_path}/login/qr">
+<button type="submit">Pedir QR</button></form>
 <p><a href="{base_path}/">Página de status desta conta</a> (QR,
 verificação e contadores)</p>"""
     if prompt.get("title"):

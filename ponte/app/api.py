@@ -270,16 +270,16 @@ class Api:
                 code = str(payload.get("code") or "").strip()
                 if not code:
                     return 400, {"error": "missing_code"}
-                worker.tiktok.submit_code(code)
+                worker.submit_code(code)
                 return 200, {"ok": True, "account_id": account_id}
             if method == "POST" and subaction == "email":
                 worker.tap_email_option()
                 return 200, {"ok": True, "account_id": account_id}
             if method == "POST" and subaction == "press":
-                worker.tiktok.press(int(payload.get("index")))
+                worker.press_login_button(int(payload.get("index")))
                 return 200, {"ok": True, "account_id": account_id}
             if method == "POST" and subaction == "tap":
-                worker.tiktok.tap(
+                worker.tap_login(
                     float(payload.get("x", 0.5)), float(payload.get("y", 0.5)),
                     payload.get("x2"), payload.get("y2"))
                 return 200, {"ok": True, "account_id": account_id}

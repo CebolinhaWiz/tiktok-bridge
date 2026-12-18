@@ -17,6 +17,7 @@ Regras de segurança do fluxo:
   em curtir/seguir/postar.
 """
 
+import hashlib
 import logging
 import threading
 import time
@@ -76,7 +77,12 @@ class BridgeService:
         self.last_qr = None
         self.last_prompt = None
         self._qr_cache = None
-        self._qr_cache_at = 0.0      
+        self._qr_cache_at = 0.0
+        # Ações de login mexem na MESMA página do TikTok: serializar
+        # evita código/press/tap concorrentes digitando um sobre o outro.
+        self._login_action_lock = threading.RLock()
+        self._last_code_hash = ""
+        self._last_code_at = 0.0
         self._stop = threading.Event()
         self._my_username = None
         self._disconnect_alert_sent = False
@@ -212,12 +218,16 @@ class BridgeService:
             return
         if event == "qr":
             self.connection = "qr"
+            self.last_prompt = None
             self.note("TikTok pediu novo login por QR — veja a página de status")
             return
         if event == "qr.status":
             return
         if event == "verify":
             self.connection = "verificacao"
+            self.last_qr = None
+            self._qr_cache = None
+            self._qr_cache_at = 0.0
             self.last_prompt = payload if isinstance(payload, dict) else None
             self.note("TikTok pediu verificação — veja a página de status")
             return
@@ -644,25 +654,35 @@ class BridgeService:
     # -- página de status ---------------------------------------------------
 
     def login_display(self):
-        """Estado atual do login para a página de status."""
+        """Estado atual do login para a página de status.
+
+        O estado do TikSocket é autoritativo: em "verify" não existe QR
+        válido para escanear e em "qr" não existe prompt de código.
+        Antes, qr/prompt antigos eram reinjetados com setdefault, então
+        a página mostrava QR velho junto da verificação (e campo de
+        código junto do QR); escanear/pedir QR nesse ponto cancela o
+        login em andamento no TikSocket e cria o loop QR->verify->QR.
+        """
         try:
-            view = self.tiktok.login_state()
+            raw_view = self.tiktok.login_state()
         except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc), "qr": self.last_qr, "prompt": self.last_prompt}
-        if not isinstance(view, dict):
-            return {"error": "resposta inesperada do TikSocket", "qr": self.last_qr}
-        if view.get("qr"):
-            self.last_qr = view.get("qr")
-        if view.get("prompt"):
-            self.last_prompt = view.get("prompt")
+            return {"error": str(exc), "state": "", "qr": {}, "prompt": {}}
+        if not isinstance(raw_view, dict):
+            return {"error": "resposta inesperada do TikSocket",
+                    "state": "", "qr": {}, "prompt": {}}
+        view = dict(raw_view)
         state = str(view.get("state") or "")
         if state == "open":
             self.connection = "aberto"
         elif state == "qr":
             self.connection = "qr"
-        elif state == "verify":
+        elif state in ("verify", "verificacao"):
             self.connection = "verificacao"
+            state = "verify"
+            view["state"] = state
         if state == "qr":
+            self.last_prompt = None
+            view["prompt"] = {}
             # Segura o mesmo QR por QR_CACHE_SECONDS: cada consulta ao
             # TikSocket pode devolver um QR novo e a página ficaria
             # trocando o código na tela, sem tempo de escanear.
@@ -670,16 +690,57 @@ class BridgeService:
             fresh_qr = view.get("qr") or {}
             if self._qr_cache and now - self._qr_cache_at < QR_CACHE_SECONDS:
                 view["qr"] = self._qr_cache
-                self.last_qr = self._qr_cache
             elif fresh_qr.get("image"):
                 self._qr_cache = fresh_qr
                 self._qr_cache_at = now
-        else:
+            self.last_qr = view.get("qr") or None
+        elif state == "verify":
+            self.last_qr = None
             self._qr_cache = None
             self._qr_cache_at = 0.0
-        view.setdefault("qr", self.last_qr)
-        view.setdefault("prompt", self.last_prompt)
+            view["qr"] = {}
+            if view.get("prompt"):
+                self.last_prompt = view.get("prompt")
+            else:
+                view["prompt"] = self.last_prompt or {}
+        else:
+            self.last_qr = None
+            self.last_prompt = None
+            self._qr_cache = None
+            self._qr_cache_at = 0.0
+            view["qr"] = {}
+            view["prompt"] = {}
         return view
+
+    def submit_code(self, code):
+        """Envia o código uma única vez por janela curta.
+
+        O formulário responde antes de a ação terminar (proxy), então
+        clique repetido/auto-refresh/Chatwoot podem reenviar o mesmo
+        código enquanto o TikSocket ainda digita na página. Reenvio
+        idêntico em 30 s é ignorado; ações diferentes serializam.
+        """
+        normalized = "".join(str(code or "").split())
+        digest = hashlib.sha256(normalized.encode()).hexdigest()
+        with self._login_action_lock:
+            now = time.time()
+            if (digest == self._last_code_hash
+                    and now - self._last_code_at < 30):
+                self.note("Código de verificação repetido ignorado "
+                          "(já enviado há poucos segundos)")
+                return {"ok": True, "deduplicated": True}
+            result = self.tiktok.submit_code(normalized)
+            self._last_code_hash = digest
+            self._last_code_at = time.time()
+            return result
+
+    def press_login_button(self, index):
+        with self._login_action_lock:
+            return self.tiktok.press(int(index))
+
+    def tap_login(self, *coords):
+        with self._login_action_lock:
+            return self.tiktok.tap(*coords)
 
     def tap_email_option(self):
         """Toca na opção "Email" da janela de verificação do TikTok, para
@@ -687,19 +748,36 @@ class BridgeService:
         clica o Email pelo número (não erra quando o modal muda de lugar);
         quando não lista — o caso comum nessa janela — toca na posição
         onde o Email aparece (0.50, 0.55, a mesma do painel do Chatwoot)."""
-        view = self.login_display()
-        prompt = view.get("prompt") or {}
-        for pos, button in enumerate(prompt.get("buttons") or []):
-            label = str(button.get("label") or "").strip().lower()
-            if "email" in label:
-                index = button.get("i")
-                self.tiktok.press(int(index) if index is not None else pos)
-                return
-        self.tiktok.tap(0.5, 0.55)
+        with self._login_action_lock:
+            view = self.login_display()
+            prompt = view.get("prompt") or {}
+            for pos, button in enumerate(prompt.get("buttons") or []):
+                label = str(button.get("label") or "").strip().lower()
+                if "email" in label:
+                    index = button.get("i")
+                    self.tiktok.press(
+                        int(index) if index is not None else pos)
+                    return
+            self.tiktok.tap(0.5, 0.55)
 
     def request_new_qr(self):
-        """Pede um QR novo ao TikSocket e limpa o QR segurado, para a
-        página mostrar o novo na próxima consulta."""
-        self._qr_cache = None
-        self._qr_cache_at = 0.0
-        return self.tiktok.request_qr()      
+        """Pede um QR novo, exceto durante a verificação.
+
+        No TikSocket, request_qr cancela o login em andamento. Pedir QR
+        enquanto o TikTok espera o código mata a verificação e volta
+        para um QR novo — o loop relatado. Nesse estado, recusar com
+        mensagem clara e manter a página no campo de código.
+        """
+        with self._login_action_lock:
+            view = self.login_display()
+            if view.get("state") == "verify":
+                raise ValueError(
+                    "verificação em andamento: envie o código recebido; "
+                    "pedir outro QR agora cancela esta verificação")
+            self._qr_cache = None
+            self._qr_cache_at = 0.0
+            self.last_qr = None
+            self.last_prompt = None
+            self._last_code_hash = ""
+            self._last_code_at = 0.0
+            return self.tiktok.request_qr()

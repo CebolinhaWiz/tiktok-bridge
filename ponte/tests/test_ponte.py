@@ -733,7 +733,9 @@ class TestLoginJson(unittest.TestCase):
         self.assertEqual(body["profile"], {"username": "maria"})
         self.assertEqual(body["qr"]["url"], "https://exemplo/qr")
         self.assertTrue(body["qr"]["image"].startswith("data:image/png;base64,"))
-        self.assertEqual(body["prompt"]["title"], "Verificação")
+        # Em estado QR não há prompt: prompt velho não pode voltar
+        # junto do QR (loop QR -> verify -> QR).
+        self.assertEqual(body["prompt"], {"needs_code": False})
         self.assertNotIn("error", body)
 
     def test_get_login_aceita_bearer(self):
@@ -765,7 +767,7 @@ class TestLoginJson(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("TikSocket fora do ar", body["error"])
         self.assertEqual(body["qr"], {})
-        self.assertEqual(body["prompt"], {})
+        self.assertEqual(body["prompt"], {"needs_code": False})
 
     def _verify_view(self):
         # Verificação real por código de 6 dígitos por e-mail: o TikSocket
@@ -807,6 +809,39 @@ class TestLoginJson(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"/login/code", data)
         self.assertIn(b'name="code"', data)
+
+    def test_verify_nao_mostra_qr_velho_nem_botao_pedir_qr(self):
+        # Regressão gleicylene: depois de escanear, a página voltava a
+        # mostrar o QR anterior junto da verificação; pedir/escanear
+        # esse QR cancela o login em andamento no TikSocket.
+        service, tiktok, port = self._start_server()
+        tiktok.login_state.side_effect = [
+            {"state": "qr", "status": "", "profile": {},
+             "qr": {"url": "https://exemplo/qr",
+                    "image": "data:image/png;base64,AAA"},
+             "prompt": {}},
+            self._verify_view(),
+        ]
+        service.login_display()  # guarda o QR da primeira consulta
+        status, _, data = _http(
+            "GET", port, f"/?token={self.TOKEN}", headers={})
+        self.assertEqual(status, 200)
+        self.assertIn(b"/login/code", data)
+        self.assertNotIn(b"data:image/png;base64,AAA", data)
+        self.assertNotIn(b"/login/qr", data)
+
+    def test_pedir_qr_durante_verify_nao_cancela_verificacao(self):
+        service, tiktok, _port = self._start_server(
+            login_view=self._verify_view())
+        with self.assertRaises(ValueError):
+            service.request_new_qr()
+        tiktok.request_qr.assert_not_called()
+
+    def test_codigo_repetido_nao_reenvia_ao_tiksocket(self):
+        service, tiktok, _port = self._start_server()
+        service.submit_code("123456")
+        service.submit_code("123 456")
+        tiktok.submit_code.assert_called_once_with("123456")
 
     def test_pagina_status_qr_nao_mostra_campo_codigo(self):
         _, _, port = self._start_server()
