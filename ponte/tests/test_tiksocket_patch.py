@@ -1,10 +1,4 @@
-"""Trava o patch local do TikSocket pinado.
-
-O TikSocket nao vive neste repo: a imagem clona o commit pinado e
-aplica tiksocket/patches/verify-page-guard.patch. Se alguem trocar o
-commit ou remover o patch sem revisar, a verificacao por codigo volta
-a explodir com page None/fechada (500) e a morrer no meio.
-"""
+"""Trava os patches locais do TikSocket pinado."""
 
 import os
 import unittest
@@ -19,24 +13,27 @@ def _read(*parts):
 
 
 class TestTikSocketPatch(unittest.TestCase):
-    def test_dockerfile_aplica_patch_no_commit_pinado(self):
+    def test_dockerfile_aplica_patches_no_commit_pinado(self):
         dockerfile = _read("tiksocket", "Dockerfile")
-        self.assertIn("2d5425c1dee543fe805fbc5488579fec5c3421c6",
-                      dockerfile)
-        self.assertIn("git apply /tmp/tiksocket-patches/"
-                      "verify-page-guard.patch", dockerfile)
+        self.assertIn("2d5425c1dee543fe805fbc5488579fec5c3421c6", dockerfile)
+        self.assertIn("git apply /tmp/tiksocket-patches/verify-page-guard.patch", dockerfile)
+        self.assertIn("git apply /tmp/tiksocket-patches/submit-code-live-dialog.patch", dockerfile)
 
-    def test_patch_protege_prompt_e_reabre_pagina(self):
+    def test_patch_protege_prompt(self):
         patch = _read("tiksocket", "patches", "verify-page-guard.patch")
-        for marker in (
-            "_ensure_page",
-            "_page_alive",
-            "verify screenshot unavailable",
-            "qr login watch retry",
-            'raise NotConnected("login page closed; request a new QR")',
-            "account.sock.login is None",
-        ):
+        for marker in ("_page_alive", "verify screenshot unavailable",
+                       "qr login watch retry", "account.sock.login is None"):
             self.assertIn(marker, patch)
+
+    def test_submit_code_nao_reabre_login_e_valida_campo(self):
+        patch = _read("tiksocket", "patches", "submit-code-live-dialog.patch")
+        for marker in ("verification code field not found",
+                       "verification code was not entered",
+                       "verification submit button not found",
+                       "verify code submitted"):
+            self.assertIn(marker, patch)
+        # submit/press/tap/drag voltam a exigir a pagina viva do dialogo
+        self.assertEqual(patch.count("page = self._alive()"), 4)
 
 
 if __name__ == "__main__":
