@@ -4,9 +4,9 @@ FROM mcr.microsoft.com/playwright/python:v1.49.0-noble
 
 COPY patches/ /tmp/tiksocket-patches/
 
-# Patch local sobre o commit pinado: verify_prompt/prompt nao pode
-# explodir (500) com page None/fechada nem matar a verificacao por
-# codigo quando a aba fecha no meio. Ver patches/verify-page-guard.patch.
+# Patches locais sobre o commit pinado: verify nao pode explodir com
+# page None/fechada, e submit_code nao pode reabrir LOGIN_URL no meio
+# da verificacao (isso destroi o dialogo e o codigo vai para o nada).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/* \
@@ -14,6 +14,7 @@ RUN apt-get update \
     && cd /tmp/tiksocket \
     && git checkout 2d5425c1dee543fe805fbc5488579fec5c3421c6 \
     && git apply /tmp/tiksocket-patches/verify-page-guard.patch \
+    && git apply /tmp/tiksocket-patches/submit-code-live-dialog.patch \
     && pip install --no-cache-dir /tmp/tiksocket \
     && playwright install chromium \
     && rm -rf /tmp/tiksocket /tmp/tiksocket-patches

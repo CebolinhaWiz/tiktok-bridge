@@ -1,0 +1,123 @@
+diff --git a/src/tiksocket/login.py b/src/tiksocket/login.py
+index 323c835..e7a9ebb 100644
+--- a/src/tiksocket/login.py
++++ b/src/tiksocket/login.py
+@@ -223,7 +223,12 @@ class QRLogin:
+             return False
+ 
+     async def prompt(self) -> VerifyPrompt:
+-        page = await self._ensure_page()
++        # Never reopen LOGIN_URL while a verify dialog may be live:
++        # a fresh login page replaces the dialog and invalidates the
++        # code the user is about to submit.
++        if not self._page_alive(self.page):
++            return VerifyPrompt()
++        page = self.page
+         try:
+             found = await page.evaluate(DIALOG_JS) or {}
+         except Exception:
+@@ -258,9 +263,6 @@ class QRLogin:
+                         if not self.done.done():
+                             self.done.set_result(profile)
+                         return
+-                    # Preserve verify across a closed tab: reopen in the
+-                    # same context before looking for the dialog again.
+-                    await self._ensure_page()
+                     if self.status == "expired":
+                         await self._refresh()
+                     if await self.covered():
+@@ -314,40 +316,79 @@ class QRLogin:
+         return self.page
+ 
+     async def submit_code(self, code: str) -> None:
+-        page = await self._ensure_page()
++        # The code only exists inside the live verify dialog. Reopening
++        # LOGIN_URL here (the old _ensure_page path) created a fresh QR
++        # page, typed the code nowhere, pressed Enter and still
++        # reported success. Fail handled instead.
++        page = self._alive()
+         code = re.sub(r"\s+", "", code or "")[:12]
+         if not code:
+             raise BadInput("empty code")
+-        await page.evaluate(DIALOG_JS)
+-        boxes = page.locator("[data-ea-input]")
+-        count = await boxes.count()
++        boxes = None
++        count = 0
++        for _ in range(10):
++            await page.evaluate(DIALOG_JS)
++            boxes = page.locator("[data-ea-input]")
++            count = await boxes.count()
++            if count:
++                break
++            await page.wait_for_timeout(500)
++        if not count:
++            raise Unavailable("verification code field not found")
+         if count > 1:
+             await boxes.first.click(timeout=5000)
+             await page.keyboard.type(code, delay=90)
+-        elif count == 1:
+-            await boxes.first.fill(code, timeout=5000)
+         else:
+-            await page.keyboard.type(code, delay=90)
++            await boxes.first.click(timeout=5000)
++            await boxes.first.fill(code, timeout=5000)
+         await page.wait_for_timeout(600)
+-        submit = page.locator("[data-ea-btn]").filter(has_text=SUBMIT)
+-        if await submit.count():
+-            await submit.first.click(timeout=5000)
+-        else:
+-            await page.keyboard.press("Enter")
++        values = []
++        for i in range(count):
++            try:
++                values.append(await boxes.nth(i).input_value(timeout=2000))
++            except Exception:
++                values.append("")
++        entered = re.sub(r"\s+", "", "".join(values))
++        if entered != code:
++            log.warning("verify code not entered: fields=%s entered_len=%s", count, len(entered))
++            raise Unavailable("verification code was not entered")
++        await page.evaluate(DIALOG_JS)
++        buttons = page.locator("[data-ea-btn]")
++        chosen = None
++        for i in range(await buttons.count()):
++            label = (await buttons.nth(i).inner_text(timeout=2000)).strip()
++            if re.search(r"resend|reenviar", label, re.I):
++                continue
++            if re.fullmatch(r"next|verify|confirm|submit|continue|ok|próximo|verificar|confirmar|continuar", label, re.I):
++                chosen = buttons.nth(i)
++                break
++        if chosen is None:
++            submit = buttons.filter(has_text=SUBMIT)
++            if await submit.count():
++                chosen = submit.first
++        if chosen is None:
++            raise Unavailable("verification submit button not found")
++        for _ in range(10):
++            if await chosen.is_enabled():
++                break
++            await page.wait_for_timeout(300)
++        await chosen.click(timeout=5000)
++        await page.wait_for_timeout(1500)
++        log.info("verify code submitted: fields=%s", count)
+         self.started = max(self.started, time.time() - self.ttl + 180)
+ 
+     async def press(self, index: int) -> None:
+-        page = await self._ensure_page()
++        page = self._alive()
+         await page.evaluate(DIALOG_JS)
+         await page.locator(f'[data-ea-btn="{int(index)}"]').first.click(timeout=5000)
+         self.started = max(self.started, time.time() - self.ttl + 180)
+ 
+     async def tap(self, x: float, y: float) -> None:
+-        page = await self._ensure_page()
++        page = self._alive()
+         await page.mouse.click(_clamp(x) * VIEWPORT["width"], _clamp(y) * VIEWPORT["height"])
+ 
+     async def drag(self, x: float, y: float, x2: float, y2: float, steps: int = 18) -> None:
+-        page = await self._ensure_page()
++        page = self._alive()
+         width, height = VIEWPORT["width"], VIEWPORT["height"]
+         await page.mouse.move(_clamp(x) * width, _clamp(y) * height)
+         await page.mouse.down()
