@@ -557,6 +557,15 @@ class BridgeHTTPServer:
                     try:
                         image = worker.tiktok.puzzle_screenshot()
                     except Exception as exc:  # noqa: BLE001
+                        # 404/409 = sem screenshot neste passo ou login
+                        # encerrado: estado tratavel, nao adianta repetir
+                        # nem virar 502/500 na pagina.
+                        if getattr(exc, "status", None) in (404, 409):
+                            self._send_json(404, {
+                                "error": "screenshot_unavailable",
+                                "message": str(exc),
+                            })
+                            return
                         last_exc = exc
                         if attempt == 0:
                             time.sleep(1)
