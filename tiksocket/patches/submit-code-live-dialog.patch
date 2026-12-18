@@ -1,7 +1,9 @@
+diff --git a/src/tiksocket/login.py b/src/tiksocket/login.py
+index 323c835..e7a9ebb 100644
 --- a/src/tiksocket/login.py
 +++ b/src/tiksocket/login.py
-@@ -234,7 +234,12 @@
-         return False
+@@ -223,7 +223,12 @@ class QRLogin:
+             return False
  
      async def prompt(self) -> VerifyPrompt:
 -        page = await self._ensure_page()
@@ -14,16 +16,17 @@
          try:
              found = await page.evaluate(DIALOG_JS) or {}
          except Exception:
-@@ -275,8 +280,5 @@
-                         self.done.set_result(profile)
-                     return
+@@ -258,9 +263,6 @@ class QRLogin:
+                         if not self.done.done():
+                             self.done.set_result(profile)
+                         return
 -                    # Preserve verify across a closed tab: reopen in the
 -                    # same context before looking for the dialog again.
 -                    await self._ensure_page()
                      if self.status == "expired":
                          await self._refresh()
                      if await self.covered():
-@@ -328,38 +330,77 @@
+@@ -314,40 +316,79 @@ class QRLogin:
          return self.page
  
      async def submit_code(self, code: str) -> None:
@@ -39,19 +42,6 @@
 -        await page.evaluate(DIALOG_JS)
 -        boxes = page.locator("[data-ea-input]")
 -        count = await boxes.count()
--        if count > 1:
--            await boxes.first.click(timeout=5000)
--            await page.keyboard.type(code, delay=90)
--        elif count == 1:
--            await boxes.first.fill(code, timeout=5000)
--        else:
--            await page.keyboard.type(code, delay=90)
--        await page.wait_for_timeout(600)
--        submit = page.locator("[data-ea-btn]").filter(has_text=SUBMIT)
--        if await submit.count():
--            await submit.first.click(timeout=5000)
--        else:
--            await page.keyboard.press("Enter")
 +        boxes = None
 +        count = 0
 +        for _ in range(10):
@@ -63,13 +53,21 @@
 +            await page.wait_for_timeout(500)
 +        if not count:
 +            raise Unavailable("verification code field not found")
-+        if count > 1:
-+            await boxes.first.click(timeout=5000)
-+            await page.keyboard.type(code, delay=90)
-+        else:
+         if count > 1:
+             await boxes.first.click(timeout=5000)
+             await page.keyboard.type(code, delay=90)
+-        elif count == 1:
+-            await boxes.first.fill(code, timeout=5000)
+         else:
+-            await page.keyboard.type(code, delay=90)
 +            await boxes.first.click(timeout=5000)
 +            await boxes.first.fill(code, timeout=5000)
-+        await page.wait_for_timeout(600)
+         await page.wait_for_timeout(600)
+-        submit = page.locator("[data-ea-btn]").filter(has_text=SUBMIT)
+-        if await submit.count():
+-            await submit.first.click(timeout=5000)
+-        else:
+-            await page.keyboard.press("Enter")
 +        values = []
 +        for i in range(count):
 +            try:
@@ -121,3 +119,5 @@
 -        page = await self._ensure_page()
 +        page = self._alive()
          width, height = VIEWPORT["width"], VIEWPORT["height"]
+         await page.mouse.move(_clamp(x) * width, _clamp(y) * height)
+         await page.mouse.down()
