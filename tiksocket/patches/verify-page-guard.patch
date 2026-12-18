@@ -1,0 +1,277 @@
+--- a/src/tiksocket/login.py
++++ b/src/tiksocket/login.py
+@@ -114,8 +114,10 @@
+         self.task: asyncio.Task | None = None
+         self.done: asyncio.Future | None = None
+         self._qr_event = asyncio.Event()
++        self._closing = False
+ 
+     async def start(self) -> QRCode:
++        self._closing = False
+         self.done = asyncio.get_running_loop().create_future()
+         self.context = await self.host.context()
+         self.page = await self.context.new_page()
+@@ -143,6 +145,38 @@
+         url = response.url
+         if "get_qrcode" in url or "check_qrconnect" in url:
+             asyncio.ensure_future(self._read(response, "get_qrcode" in url))
++
++    @staticmethod
++    def _page_alive(page: Page | None) -> bool:
++        try:
++            return page is not None and not page.is_closed()
++        except Exception:
++            return False
++
++    async def _ensure_page(self) -> Page:
++        """Return the login page, reopening it in the same context.
++
++        The verification dialog lives in the browser context, not in a
++        single tab. If TikTok/Playwright closes the tab mid-verify,
++        reopening LOGIN_URL in that context preserves cookies and lets
++        the dialog (or a fresh QR) render again instead of leaving
++        ``self.page`` as None for every later prompt/screenshot poll.
++        A dead context is a handled 409, never an AttributeError 500.
++        """
++        if self._page_alive(self.page):
++            return self.page
++        if self._closing or self.context is None:
++            raise NotConnected("no login in progress")
++        try:
++            page = await self.context.new_page()
++            page.on("response", self._on_response)
++            await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
++        except Exception as exc:
++            self.page = None
++            raise NotConnected("login page closed; request a new QR") from exc
++        self.page = page
++        self.prompt_sig = ""
++        return page
+ 
+     async def _read(self, response, is_qr: bool) -> None:
+         try:
+@@ -167,54 +201,88 @@
+             await self.emit("qr.status", status)
+ 
+     async def _canvas_qr(self) -> QRCode:
++        page = await self._ensure_page()
+         image = None
+         try:
+-            canvas = self.page.locator("canvas").first
++            canvas = page.locator("canvas").first
+             await canvas.wait_for(state="visible", timeout=20000)
+             image = await canvas.screenshot(timeout=10000)
+         except Exception:
+-            image = await self.page.screenshot(timeout=10000)
++            try:
++                image = await page.screenshot(timeout=10000)
++            except Exception as exc:
++                raise Unavailable("TikTok login page did not render") from exc
+         return QRCode(url=decode_image(image) if image else "", image=image, expires_in=self.ttl)
+ 
+     async def covered(self) -> bool:
++        if not self._page_alive(self.page):
++            return False
+         try:
+             return bool(await self.page.evaluate(COVERED_JS))
+         except Exception:
+             return False
+ 
+     async def prompt(self) -> VerifyPrompt:
+-        try:
+-            found = await self.page.evaluate(DIALOG_JS) or {}
++        page = await self._ensure_page()
++        try:
++            found = await page.evaluate(DIALOG_JS) or {}
+         except Exception:
+             found = {}
+         prompt = VerifyPrompt(title=found.get("title") or "", lines=found.get("lines") or [],
+                               buttons=found.get("buttons") or [], inputs=found.get("inputs") or [],
+                               captcha=bool(found.get("captcha")))
+         if prompt.captcha or not (prompt.buttons or prompt.inputs or prompt.lines):
+-            prompt.screenshot = await self.page.screenshot(type="jpeg", quality=70, timeout=10000)
++            # A screenshot is best-effort: TargetClosedError here used to
++            # escape as HTTP 500 and, via _watch, kill the whole verify.
++            try:
++                prompt.screenshot = await page.screenshot(type="jpeg", quality=70, timeout=10000)
++            except Exception as exc:
++                log.warning("verify screenshot unavailable: %s", exc)
++                prompt.screenshot = None
+         return prompt
+ 
+     async def _watch(self) -> None:
++        failures = 0
+         try:
+             while time.time() - self.started < self.ttl:
+                 await asyncio.sleep(2)
+-                cookies = await self.context.cookies(HOME)
+-                if has_session(cookies):
+-                    await asyncio.sleep(3)
+-                    profile = await fetch_profile(self.context) or Profile()
+-                    self.auth.save_state(await self.context.storage_state())
+-                    self.auth.save_profile(profile.to_dict())
+-                    if not self.done.done():
+-                        self.done.set_result(profile)
+-                    return
+-                if self.status == "expired":
+-                    await self._refresh()
+-                if await self.covered():
+-                    prompt = await self.prompt()
+-                    sig = json.dumps([prompt.title, prompt.lines, [b.get("label") for b in prompt.buttons]])
+-                    if sig != self.prompt_sig:
+-                        self.prompt_sig = sig
+-                        await self.emit("verify", prompt)
++                try:
++                    if self.context is None:
++                        raise NotConnected("no login in progress")
++                    cookies = await self.context.cookies(HOME)
++                    if has_session(cookies):
++                        await asyncio.sleep(3)
++                        profile = await fetch_profile(self.context) or Profile()
++                        self.auth.save_state(await self.context.storage_state())
++                        self.auth.save_profile(profile.to_dict())
++                        if not self.done.done():
++                            self.done.set_result(profile)
++                        return
++                    # Preserve verify across a closed tab: reopen in the
++                    # same context before looking for the dialog again.
++                    await self._ensure_page()
++                    if self.status == "expired":
++                        await self._refresh()
++                    if await self.covered():
++                        prompt = await self.prompt()
++                        sig = json.dumps([prompt.title, prompt.lines, [b.get("label") for b in prompt.buttons]])
++                        if sig != self.prompt_sig:
++                            self.prompt_sig = sig
++                            await self.emit("verify", prompt)
++                    failures = 0
++                except asyncio.CancelledError:
++                    raise
++                except NotConnected:
++                    raise
++                except Exception as exc:
++                    # Transient Playwright/TikTok errors (target closed,
++                    # inbox/profile load) must not end a verify that the
++                    # user is still completing. Retry briefly; only a
++                    # persistently dead context fails the login.
++                    failures += 1
++                    log.warning("qr login watch retry %s: %s", failures, exc)
++                    if failures >= 5:
++                        raise Unavailable(str(exc)) from exc
+             if not self.done.done():
+                 self.done.set_exception(LoginExpired("QR code expired"))
+         except asyncio.CancelledError:
+@@ -223,11 +291,14 @@
+             log.exception("qr login failed")
+             await snapshot(self.page, self.auth.debug_folder(), "login-error.png")
+             if not self.done.done():
+-                self.done.set_exception(Unavailable(str(exc)))
++                self.done.set_exception(exc if isinstance(exc, (NotConnected, Unavailable, LoginExpired))
++                                        else Unavailable(str(exc)))
+         finally:
+             await self.close()
+ 
+     async def _refresh(self) -> None:
++        if not self._page_alive(self.page):
++            return
+         try:
+             text = (await body_text(self.page)).lower()
+             if "expired" in text or "refresh" in text:
+@@ -238,12 +309,12 @@
+             pass
+ 
+     def _alive(self) -> Page:
+-        if self.page is None or self.page.is_closed():
++        if not self._page_alive(self.page):
+             raise NotConnected("no login in progress")
+         return self.page
+ 
+     async def submit_code(self, code: str) -> None:
+-        page = self._alive()
++        page = await self._ensure_page()
+         code = re.sub(r"\s+", "", code or "")[:12]
+         if not code:
+             raise BadInput("empty code")
+@@ -266,17 +337,17 @@
+         self.started = max(self.started, time.time() - self.ttl + 180)
+ 
+     async def press(self, index: int) -> None:
+-        page = self._alive()
++        page = await self._ensure_page()
+         await page.evaluate(DIALOG_JS)
+         await page.locator(f'[data-ea-btn="{int(index)}"]').first.click(timeout=5000)
+         self.started = max(self.started, time.time() - self.ttl + 180)
+ 
+     async def tap(self, x: float, y: float) -> None:
+-        page = self._alive()
++        page = await self._ensure_page()
+         await page.mouse.click(_clamp(x) * VIEWPORT["width"], _clamp(y) * VIEWPORT["height"])
+ 
+     async def drag(self, x: float, y: float, x2: float, y2: float, steps: int = 18) -> None:
+-        page = self._alive()
++        page = await self._ensure_page()
+         width, height = VIEWPORT["width"], VIEWPORT["height"]
+         await page.mouse.move(_clamp(x) * width, _clamp(y) * height)
+         await page.mouse.down()
+@@ -290,14 +361,16 @@
+         return await asyncio.wait_for(asyncio.shield(self.done), timeout)
+ 
+     async def close(self) -> None:
+-        if self.context is not None:
+-            try:
+-                await self.context.close()
++        self._closing = True
++        context, self.context, self.page = self.context, None, None
++        if context is not None:
++            try:
++                await context.close()
+             except Exception:
+                 pass
+-        self.context, self.page = None, None
+ 
+     async def cancel(self) -> None:
++        self._closing = True
+         if self.task is not None and not self.task.done():
+             self.task.cancel()
+         await self.close()
+--- a/src/tiksocket/client.py
++++ b/src/tiksocket/client.py
+@@ -91,9 +91,15 @@
+         try:
+             profile = await login.wait()
+         except TikSocketError as exc:
++            # Clear the dead login: leaving it behind made verify_prompt()
++            # call prompt() on a closed/None page (HTTP 500) forever.
++            if self.login is login:
++                self.login = None
+             await self._update("close", reason=exc.code)
+             return
+         except asyncio.CancelledError:
++            if self.login is login:
++                self.login = None
+             return
+         if self.login is login:
+             self.login = None
+--- a/src/tiksocket/server/app.py
++++ b/src/tiksocket/server/app.py
+@@ -92,7 +92,7 @@
+                 if self.listen:
+                     sock.start_listening()
+             elif update.get("connection") == "close" and account.login != "open":
+-                account.login = "closed"
++                account.login, account.qr, account.prompt = "closed", None, None
+ 
+         sock.on("qr", on_qr)
+         sock.on("verify", on_verify)
+@@ -113,6 +113,11 @@
+                 queue.put_nowait(message)
+ 
+     def login_view(self, account: Account) -> dict:
++        # Reconcile stale verify/qr after the login task died: polling
++        # must return a handled closed state, not a phantom verify
++        # whose screenshot endpoint then explodes.
++        if account.login in ("qr", "verify") and account.sock.login is None:
++            account.login, account.qr, account.prompt = "closed", None, None
+         view = {"state": account.login, "status": account.status, "profile": account.sock.profile.to_dict()
+                 if account.sock.auth.exists else None}
+         if account.qr is not None and account.login == "qr":
