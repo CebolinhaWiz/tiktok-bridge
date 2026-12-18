@@ -116,7 +116,7 @@ class Account {
       });
       let loaded = false;
       for (let attempt = 0; attempt < 3 && !loaded; attempt++) {
-        try { await this.page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }); loaded = true; }
+        try { await this.page.goto(LOGIN_URL, { waitUntil: 'domcontentloaded', timeout: 30000 }); loaded = true; }
         catch (e) { console.warn(`[${this.name}] login page failed try ${attempt + 1}: ${e.message}`); await sleep(2000 * (attempt + 1)); }
       }
       if (!loaded) { this.state = 'closed'; throw new HttpError(502, 'unavailable', 'TikTok login page did not load'); }
@@ -124,11 +124,11 @@ class Account {
       if (!this.qr || !this.qr.image) {
         try {
           const canvas = this.page.locator('canvas').first;
-          await canvas.waitFor({ state: 'visible', timeout: 20000 });
-          const shot = await canvas.screenshot({ timeout: 10000 });
+          await canvas.waitFor({ state: 'visible', timeout: 10000 });
+          const shot = await canvas.screenshot({ timeout: 5000 });
           this.qr = { url: (this.qr && this.qr.url) || '', image: `data:image/png;base64,${shot.toString('base64')}` };
         } catch {
-          const shot = await this.page.screenshot({ timeout: 10000 }).catch(() => null);
+          const shot = await this.page.screenshot({ timeout: 5000 }).catch(() => null);
           if (!shot) { this.state = 'closed'; throw new HttpError(502, 'unavailable', 'TikTok login page did not render'); }
           this.qr = { url: '', image: `data:image/png;base64,${shot.toString('base64')}` };
         }
@@ -265,7 +265,7 @@ class Account {
   }
   async screenshot() {
     const page = this.livePageOrThrow();
-    return page.screenshot({ type: 'jpeg', quality: 70, timeout: 10000 });
+    try { return await page.screenshot({ type: 'jpeg', quality: 70, timeout: 3000 }); } catch { throw new HttpError(404, 'screenshot_unavailable', 'screenshot indisponível nesta etapa'); }
   }
   async closeLoginPage() {
     this.stopWatch();
