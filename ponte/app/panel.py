@@ -117,7 +117,22 @@ a { color: #7db4ff; }
 """
 
 
-def _page(title, body, nav=True):
+AUTO_REFRESH_JS = """
+<script>
+setInterval(function () {
+  if (document.hidden) return;
+  var el = document.activeElement;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+             el.tagName === 'SELECT')) return;
+  var code = document.querySelector('input[name="code"]');
+  if (code && code.value) return;
+  location.reload();
+}, 4000);
+</script>
+"""
+
+
+def _page(title, body, nav=True, auto_refresh=False):
     nav_html = ""
     if nav:
         nav_html = (
@@ -142,6 +157,7 @@ def _page(title, body, nav=True):
 {nav_html}
 {body}
 </main>
+{AUTO_REFRESH_JS if auto_refresh else ""}
 </body>
 </html>"""
 
@@ -277,7 +293,8 @@ verificação e contadores)</p>"""
 <h2>Eventos recentes</h2>
 {_events_html(events)}
 </section>"""
-    return _page(session or "Conta", body)
+    connected = _state_label(merged) == "conectado"
+    return _page(session or "Conta", body, auto_refresh=not connected)
 
 
 def render_events(events):

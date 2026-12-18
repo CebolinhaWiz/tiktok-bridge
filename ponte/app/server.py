@@ -888,7 +888,9 @@ class BridgeHTTPServer:
 
 def render_status_page(service, view, token_suffix, base_path=""):
     """Página simples, pensada para abrir no celular (é por ela que o QR é
-    escaneado). Sem JavaScript, sem dependência externa."""
+    escaneado). Sem dependência externa; o único JavaScript é o
+    auto-refresh leve enquanto aguarda login (para ao conectar e não
+    recarrega com campo focado/código digitado)."""
     state = _esc(view.get("state") or service.connection)
     status = _esc(view.get("status") or "")
     profile = view.get("profile") or {}
@@ -920,7 +922,7 @@ def render_status_page(service, view, token_suffix, base_path=""):
         # Sem QR ainda (ex.: estado "none", login nunca iniciado): o botão
         # precisa aparecer aqui também, senão não há como pedir o QR.
         qr_html = (
-            '<p>O QR ainda não apareceu. Toque em Pedir QR, aguarde alguns segundos e atualize a página.</p>'
+            '<p>O QR ainda não apareceu. Toque em Pedir QR, a página atualiza sozinha quando ele aparecer.</p>'
             '<form method="post" action="' + base_path + '/login/qr' + token_suffix + '">'
             '<button type="submit">Pedir QR</button></form>'
         )
@@ -949,25 +951,19 @@ def render_status_page(service, view, token_suffix, base_path=""):
         prompt_html = f"<h2>{title}</h2><ul>{lines}</ul>"
         if buttons_html:
             prompt_html += f"<p>Botões: </p><p>{buttons_html}</p>"
-        # Botão para pedir o código por email: toca na opção "Email" da
-        # janela de verificação (pelo número quando o TikTok lista os
-        # botões, por coordenada quando não lista). Fica acima da caixa
-        # do código, para o fluxo ser: clicar aqui, receber o código,
-        # digitar na caixa abaixo e enviar.
-        prompt_html += (
-            '<form method="post" action="' + base_path + '/login/email' + token_suffix + '">'
-            '<button type="submit">Enviar código por email</button></form>'
-        )
-        # O campo de código aparece sempre que há um prompt de verificação:
-        # o estado do TikSocket pode atrasar em relação à tela real do
-        # TikTok (a tela de código já pode estar aberta enquanto o estado
-        # ainda diz "qr") — e sem o campo não há como enviar o código.
-        prompt_html += (
-            '<form method="post" action="' + base_path + '/login/code' + token_suffix + '">'
-            '<label>Código recebido por SMS ou e-mail: '
-            '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
-            '<button type="submit">Enviar código</button></form>'
-        )
+        # Campo de código/email só quando a verificação pede código:
+        # estado "verify" (o TikSocket nem sempre marca needs_code) ou
+        # needs_code explícito. No estado QR puro, mostrar o campo só
+        # confunde — o caminho é escanear.
+        if prompt.get("needs_code") or state in ("verify", "verificacao"):
+            prompt_html += (
+                '<form method="post" action="' + base_path + '/login/email' + token_suffix + '">'
+                '<button type="submit">Enviar código por email</button></form>'
+                '<form method="post" action="' + base_path + '/login/code' + token_suffix + '">'
+                '<label>Código recebido por SMS ou e-mail: '
+                '<input name="code" inputmode="numeric" autocomplete="one-time-code"></label> '
+                '<button type="submit">Enviar código</button></form>'
+            )
         if prompt.get("captcha") or prompt.get("has_screenshot"):
             prompt_html += (
                 '<p>Quebra-cabeça: arraste a peça até o buraco. Veja a foto e informe '
@@ -994,6 +990,9 @@ def render_status_page(service, view, token_suffix, base_path=""):
             "<p><strong>nenhuma caixa cadastrada ainda</strong> — crie a caixa "
             "TikTok Lite no Chatwoot; o cadastro é automático.</p>"
         )
+    connected = state in ("open", "aberto", "connected", "confirmado",
+                          "confirmed")
+    auto_refresh = "" if connected else panel.AUTO_REFRESH_JS
     counters = service.counters
     lines = "".join(f"<li>{_esc(line)}</li>" for line in reversed(service.recent_lines))
 
@@ -1060,5 +1059,6 @@ a.refresh {{ display: inline-flex; align-items: center; min-height: 44px; paddin
 </section>
 <p><a class="refresh" href="{base_path}/{token_suffix}">Atualizar</a></p>
 </main>
+{auto_refresh}
 </body>
 </html>"""

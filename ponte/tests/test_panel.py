@@ -8,6 +8,7 @@ import urllib.parse
 
 from test_multi_workers import MultiBase
 
+from app import panel
 from app.server import BridgeHTTPServer
 
 
@@ -142,3 +143,20 @@ class TestPainel(MultiBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPainelAutoRefresh(unittest.TestCase):
+    def _render(self, state):
+        account = {"id": 1, "session_name": "gleicylene", "username": "",
+                   "inbox_label": ""}
+        view = {"state": state, "qr": {}, "prompt": {}}
+        return panel.render_account(account, view, [], "https://x/conta/g")
+
+    def test_conta_aguardando_login_atualiza_sozinha(self):
+        body = self._render("qr")
+        self.assertIn("setInterval", body)
+        self.assertIn("4000", body)
+        self.assertIn("document.activeElement", body)
+
+    def test_conta_conectada_nao_atualiza_sozinha(self):
+        self.assertNotIn("setInterval", self._render("open"))
