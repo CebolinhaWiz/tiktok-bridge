@@ -1,0 +1,1 @@
+{"dependencies":{"playwright":"1.49.0"},"engines":{"node":">=20"},"name":"tiksocket-node","private":true,"scripts":{"start":"node src/server.js","test":"node --test test/*.test.js"},"type":"commonjs","version":"0.1.0"}

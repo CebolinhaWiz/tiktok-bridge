@@ -47,10 +47,35 @@ services:
       restart_policy:
         condition: on-failure
 
+  # Login Node/Playwright lado a lado (feature flag): a ponte só usa
+  # quando TIKSOCKET_URL=http://tiksocket-node:8787 no Environment.
+  tiksocket-node:
+    image: ghcr.io/cebolinhawiz/tiktok-bridge-tiksocket-node:${IMAGE_TAG:-latest}
+    restart: unless-stopped
+    profiles: ["node"]
+    environment:
+      TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
+      TIKSOCKET_KEY: ${TIKSOCKET_KEY}
+      TIKSOCKET_TZ: ${TIKSOCKET_TZ:-America/Sao_Paulo}
+      TIKSOCKET_LEGACY_URL: http://tiksocket:8787
+    volumes:
+      - tiktok-bridge-tiktok-node-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1024M
+
   ponte:
     image: ghcr.io/cebolinhawiz/tiktok-bridge-ponte:${IMAGE_TAG:-latest}
     environment:
-      TIKSOCKET_URL: http://tiksocket:8787
+      TIKSOCKET_URL: ${TIKSOCKET_URL:-http://tiksocket:8787}
       TIKSOCKET_TOKEN: ${TIKSOCKET_TOKEN}
       TIKTOK_ACCOUNT: ${TIKTOK_ACCOUNT:-default}
       CHATWOOT_URL: ${CHATWOOT_URL:-https://atender.bigcreditos.com.br}
@@ -114,6 +139,7 @@ volumes:
   tiktok-bridge-tiktok-data:
     external: true
   tiktok-bridge-ponte-data:
+  tiktok-bridge-tiktok-node-data:
     external: true
 
 networks:
